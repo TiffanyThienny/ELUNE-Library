@@ -253,6 +253,25 @@ export class AIService {
   /** Jobs running in THIS process, one per book (their state is also in summary_jobs). */
   private summaryJobs = new Map<string, RuntimeSummaryJob>();
 
+  /** In-flight single-request AI tasks (chapter summary, flashcards, quiz) keyed by task identity. */
+  private inFlightTasks = new Map<string, Promise<unknown>>();
+
+  /**
+   * Deduplicate concurrent in-flight AI calls for the same key so parallel requests
+   * share one Gemini call and never trigger duplicate quota usage.
+   */
+  private dedupInFlight<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const existing = this.inFlightTasks.get(key) as Promise<T> | undefined;
+    if (existing) return existing;
+    const promise = fn().finally(() => {
+      if (this.inFlightTasks.get(key) === promise) {
+        this.inFlightTasks.delete(key);
+      }
+    });
+    this.inFlightTasks.set(key, promise);
+    return promise;
+  }
+
   /** The book's saved AI summary (latest), or null. Never generates anything. */
   async getSavedBookSummary(bookId: string): Promise<BookSummaryResult | null> {
     const rows = await prisma.summary.findMany({
@@ -905,9 +924,14 @@ ${SUMMARY_JSON_SHAPE}`
   }
 
   /**
-   * Summarize Chapter (with database caching)
+   * Summarize Chapter (with database caching and in-flight deduplication)
    */
   async summarizeChapter(chapterId: string, userId?: string, forceRefresh = false): Promise<{ summary: string; keyPoints: string[] }> {
+    const key = `chapter:${chapterId}:${forceRefresh ? 'refresh' : 'cached'}`;
+    return this.dedupInFlight(key, () => this.runSummarizeChapter(chapterId, userId, forceRefresh));
+  }
+
+  private async runSummarizeChapter(chapterId: string, userId?: string, forceRefresh = false): Promise<{ summary: string; keyPoints: string[] }> {
     if (!forceRefresh) {
       const cached = await prisma.summary.findFirst({
         where: { chapterId, summaryType: 'chapter' }
@@ -1076,9 +1100,15 @@ Question: ${question}`);
 
 
   /**
-   * Generate Flashcards
+   * Generate Flashcards (with in-flight deduplication per book+user)
    */
   async generateFlashcards(bookId: string, userId?: string): Promise<GeneratedFlashcard[]> {
+    return this.dedupInFlight(`flashcards:${bookId}:${userId || 'anon'}`, () =>
+      this.runGenerateFlashcards(bookId, userId)
+    );
+  }
+
+  private async runGenerateFlashcards(bookId: string, userId?: string): Promise<GeneratedFlashcard[]> {
     const book = await prisma.book.findUnique({
       where: { id: bookId },
       include: {
@@ -1135,9 +1165,15 @@ ${contextText}`;
   }
 
   /**
-   * Generate Quiz
+   * Generate Quiz (with in-flight deduplication per book+user)
    */
   async generateQuiz(bookId: string, userId?: string): Promise<GeneratedQuiz[]> {
+    return this.dedupInFlight(`quiz:${bookId}:${userId || 'anon'}`, () =>
+      this.runGenerateQuiz(bookId, userId)
+    );
+  }
+
+  private async runGenerateQuiz(bookId: string, userId?: string): Promise<GeneratedQuiz[]> {
     const book = await prisma.book.findUnique({
       where: { id: bookId },
       include: {

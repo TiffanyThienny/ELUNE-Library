@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/prisma';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { ensureBookAccess } from '../utils/bookAccess.util';
 
 export const getChapterAudio = async (req: Request, res: Response): Promise<void> => {
@@ -114,6 +114,6 @@ export const getChapterAudio = async (req: Request, res: Response): Promise<void
     );
   } catch (error: any) {
     console.error('getChapterAudio error:', error);
-    sendError(res, 'Failed to retrieve audio track', error.message, 500);
+    sendServerError(res, 'Failed to retrieve audio track', error, 'AUDIO_TRACK_FAILED');
   }
 };

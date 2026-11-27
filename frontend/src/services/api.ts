@@ -454,14 +454,23 @@ export const aiService = {
     onProgress?: (done: number, total: number) => void,
     isCancelled?: () => boolean
   ): Promise<{ success: boolean; data: { audioUrl: string; durationSeconds: number; cached: boolean; voice: string; model: string; kind: string; summaryId?: string } }> => {
-    // A six-section summary is many TTS chunks (one Gemini speech request each). The server
-    // answers 202 with real chunk progress while it keeps synthesizing; asking again joins that work.
+    // Initial POST triggers synthesis (or joins an existing job).
+    const initial = await api.request<{ success: boolean; data: any }>(`/api/ai/narration/book/${encodeURIComponent(bookId)}`, { method: 'POST', timeoutMs: 90000 });
+    if (initial?.data?.state !== 'running') return initial;
+    onProgress?.(initial.data.chunksDone, initial.data.chunksTotal);
+
+    // Subsequent polls use GET (read-only status check; no AI trigger).
     for (;;) {
-      const res = await api.request<{ success: boolean; data: any }>(`/api/ai/narration/book/${encodeURIComponent(bookId)}`, { method: 'POST', timeoutMs: 90000 });
-      if (res?.data?.state !== 'running') return res;
-      onProgress?.(res.data.chunksDone, res.data.chunksTotal);
       await new Promise((r) => setTimeout(r, 4000));
       if (isCancelled?.()) throw Object.assign(new Error('Cancelled.'), { code: 'CANCELLED' });
+      const res = await api.request<{ success: boolean; data: any }>(`/api/ai/narration/book/${encodeURIComponent(bookId)}/status`, { method: 'GET', timeoutMs: 30000 });
+      if (res?.data?.state !== 'running') {
+        // If the status endpoint returns a completed result, return it.
+        // If it only returns status, do a final POST to get the full result.
+        if (res?.data?.audioUrl) return res;
+        return api.request(`/api/ai/narration/book/${encodeURIComponent(bookId)}`, { method: 'POST', timeoutMs: 90000 });
+      }
+      onProgress?.(res.data.chunksDone, res.data.chunksTotal);
     }
   },
 
@@ -492,7 +501,7 @@ export const adminService = {
     api.get<{ success: boolean; data: { books: any[] } }>('/api/admin/books'),
 
   getPendingBooks: () =>
-    api.get<{ success: boolean; data: { pendingBooks: any[] } }>('/api/admin/books/pending'),
+    api.get<{ success: boolean; data: { books?: any[]; pendingBooks?: any[] } }>('/api/admin/books/pending'),
 
   approveBook: (bookId: string, notes?: string) =>
     api.put<{ success: boolean; data: { book: any }; message: string }>(`/api/admin/books/${bookId}/approve`, { notes }),

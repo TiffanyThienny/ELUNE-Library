@@ -7,7 +7,10 @@ import rateLimit from 'express-rate-limit';
  * not use up the general budget; they have their own, per-minute limit instead.
  */
 export const isStatusPoll = (method: string, path: string): boolean =>
-  method === 'GET' && (/^\/(api\/)?books\/[^/]+\/(ocr|processing-status)\/?$/.test(path) || /^\/(api\/)?(ai\/)?summary\/book\/[^/]+\/?$/.test(path));
+  method === 'GET' &&
+  (/^\/(api\/)?books\/[^/]+\/(ocr|processing-status)\/?$/.test(path) ||
+    /^\/(api\/)?(ai\/)?summary\/book\/[^/]+\/?$/.test(path) ||
+    /^\/(api\/)?(ai\/)?narration\/book\/[^/]+\/status\/?$/.test(path));
 
 export const statusPollLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -43,5 +46,18 @@ export const aiRateLimiter = rateLimit({
     success: false,
     message: 'AI request limit reached. Please wait a minute before making more AI requests.',
     error: 'AI_RATE_LIMIT_EXCEEDED'
+  }
+});
+
+// Brute-force protection for login/register: 20 attempts per 15 minutes per IP
+export const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many authentication attempts. Please try again in 15 minutes.',
+    error: 'AUTH_RATE_LIMIT_EXCEEDED'
   }
 });

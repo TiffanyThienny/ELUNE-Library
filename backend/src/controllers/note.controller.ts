@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/prisma';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { ensureBookAccess, ensureParagraphAnchorAccess } from '../utils/bookAccess.util';
 
 export const getBookNotes = async (req: Request, res: Response): Promise<void> => {
@@ -27,7 +27,7 @@ export const getBookNotes = async (req: Request, res: Response): Promise<void> =
     sendSuccess(res, { notes }, 'Book notes retrieved');
   } catch (error: any) {
     console.error('getBookNotes error:', error);
-    sendError(res, 'Failed to retrieve notes', error.message, 500);
+    sendServerError(res, 'Failed to retrieve notes', error, 'NOTES_FETCH_FAILED');
   }
 };
 
@@ -78,7 +78,7 @@ export const getAllUserNotes = async (req: Request, res: Response): Promise<void
     sendSuccess(res, { notes: formatted }, 'All user notes retrieved');
   } catch (error: any) {
     console.error('getAllUserNotes error:', error);
-    sendError(res, 'Failed to fetch notes', error.message, 500);
+    sendServerError(res, 'Failed to fetch notes', error, 'NOTES_ALL_FAILED');
   }
 };
 
@@ -114,7 +114,7 @@ export const createNote = async (req: Request, res: Response): Promise<void> => 
     sendSuccess(res, note, 'Note created for paragraph', 201);
   } catch (error: any) {
     console.error('createNote error:', error);
-    sendError(res, 'Failed to create note', error.message, 500);
+    sendServerError(res, 'Failed to create note', error, 'NOTE_CREATE_FAILED');
   }
 };
 
@@ -148,7 +148,7 @@ export const updateNote = async (req: Request, res: Response): Promise<void> => 
     sendSuccess(res, updated, 'Note updated');
   } catch (error: any) {
     console.error('updateNote error:', error);
-    sendError(res, 'Failed to update note', error.message, 500);
+    sendServerError(res, 'Failed to update note', error, 'NOTE_UPDATE_FAILED');
   }
 };
 
@@ -177,6 +177,6 @@ export const deleteNote = async (req: Request, res: Response): Promise<void> => 
     sendSuccess(res, { id }, 'Note deleted');
   } catch (error: any) {
     console.error('deleteNote error:', error);
-    sendError(res, 'Failed to delete note', error.message, 500);
+    sendServerError(res, 'Failed to delete note', error, 'NOTE_DELETE_FAILED');
   }
 };

@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/prisma';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { canUserAccessBook } from '../utils/permission.util';
 import { presentCoverUrl } from '../utils/coverUrl.util';
 import { ensureBookAccess } from '../utils/bookAccess.util';
@@ -128,7 +128,7 @@ export const getReaderData = async (req: Request, res: Response): Promise<void> 
     );
   } catch (error: any) {
     console.error('getReaderData error:', error);
-    sendError(res, 'Failed to load reader data', error.message, 500);
+    sendServerError(res, 'Failed to load reader data', error, 'READER_LOAD_FAILED');
   }
 };
 
@@ -179,6 +179,6 @@ export const saveReadingProgress = async (req: Request, res: Response): Promise<
     sendSuccess(res, progress, 'Reading progress saved');
   } catch (error: any) {
     console.error('saveReadingProgress error:', error);
-    sendError(res, 'Failed to save reading progress', error.message, 500);
+    sendServerError(res, 'Failed to save reading progress', error, 'PROGRESS_SAVE_FAILED');
   }
 };

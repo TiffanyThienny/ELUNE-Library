@@ -33,8 +33,8 @@ export const AdminPendingReviewsPage: React.FC = () => {
     setLoading(true);
     try {
       const res = await adminService.getPendingBooks();
-      if (res.success && res.data?.pendingBooks) {
-        setPendingBooks(res.data.pendingBooks);
+      if (res.success && (res.data?.books || res.data?.pendingBooks)) {
+        setPendingBooks(res.data.books ?? res.data.pendingBooks ?? []);
       }
     } catch (err) {
       console.error('Failed to load pending books', err);

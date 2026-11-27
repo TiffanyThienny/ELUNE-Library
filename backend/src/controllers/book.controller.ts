@@ -6,7 +6,7 @@ import { ENV } from '../config/env';
 import { storageService } from '../services/storage.service';
 import { documentService, describeTextlessPdf } from '../services/document.service';
 import { EPUB_UNSUPPORTED_MESSAGE } from '../middleware/upload.middleware';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { Visibility, BookStatus, BlockType, ProcessingStatus } from '@prisma/client';
 import { canUserAccessBook, resolveBookUploadStatus } from '../utils/permission.util';
 import { presentCoverUrl } from '../utils/coverUrl.util';
@@ -185,7 +185,7 @@ export const getBooks = async (req: Request, res: Response): Promise<void> => {
     );
   } catch (error: any) {
     console.error('getBooks error:', error);
-    sendError(res, 'Failed to retrieve books', error.message, 500);
+    sendServerError(res, 'Failed to retrieve books', error, 'BOOKS_FETCH_FAILED');
   }
 };
 
@@ -236,7 +236,7 @@ export const getBookById = async (req: Request, res: Response): Promise<void> =>
     sendSuccess(res, formatBookForResponse(book), 'Book details retrieved');
   } catch (error: any) {
     console.error('getBookById error:', error);
-    sendError(res, 'Failed to fetch book details', error.message, 500);
+    sendServerError(res, 'Failed to fetch book details', error, 'BOOK_DETAIL_FAILED');
   }
 };
 
@@ -285,7 +285,7 @@ export const getBookFile = async (req: Request, res: Response): Promise<void> =>
     });
   } catch (error: any) {
     console.error('getBookFile error:', error);
-    sendError(res, 'Failed to serve book file', error.message, 500);
+    sendServerError(res, 'Failed to serve book file', error, 'BOOK_FILE_FAILED');
   }
 };
 
@@ -335,7 +335,7 @@ export const getMyUploads = async (req: Request, res: Response): Promise<void> =
     sendSuccess(res, { books: formatted }, 'My uploaded books retrieved');
   } catch (error: any) {
     console.error('getMyUploads error:', error);
-    sendError(res, 'Failed to retrieve uploads', error.message, 500);
+    sendServerError(res, 'Failed to retrieve uploads', error, 'UPLOADS_FETCH_FAILED');
   }
 };
 
@@ -880,7 +880,7 @@ export const getUploadStatus = async (req: Request, res: Response): Promise<void
     sendSuccess(res, { status: entry.status }, `Upload ${entry.status}`);
   } catch (error: any) {
     console.error('getUploadStatus error:', error);
-    sendError(res, 'Failed to fetch upload status', error.message, 500);
+    sendServerError(res, 'Failed to fetch upload status', error, 'UPLOAD_STATUS_FAILED');
   }
 };
 
@@ -931,7 +931,7 @@ export const getProcessingStatus = async (req: Request, res: Response): Promise<
     );
   } catch (error: any) {
     console.error('getProcessingStatus error:', error);
-    sendError(res, 'Failed to fetch processing status', error.message, 500);
+    sendServerError(res, 'Failed to fetch processing status', error, 'PROCESSING_STATUS_FAILED');
   }
 };
 
@@ -1023,7 +1023,7 @@ export const getBookContent = async (req: Request, res: Response): Promise<void>
     );
   } catch (error: any) {
     console.error('getBookContent error:', error);
-    sendError(res, 'Failed to fetch book content', error.message, 500);
+    sendServerError(res, 'Failed to fetch book content', error, 'BOOK_CONTENT_FAILED');
   }
 };
 
@@ -1058,7 +1058,7 @@ export const getBookProgress = async (req: Request, res: Response): Promise<void
     sendSuccess(res, { progress }, 'Reading progress retrieved');
   } catch (error: any) {
     console.error('getBookProgress error:', error);
-    sendError(res, 'Failed to get progress', error.message, 500);
+    sendServerError(res, 'Failed to get progress', error, 'PROGRESS_FETCH_FAILED');
   }
 };
 
@@ -1116,7 +1116,7 @@ export const saveBookProgress = async (req: Request, res: Response): Promise<voi
     sendSuccess(res, { progress }, 'Progress saved successfully');
   } catch (error: any) {
     console.error('saveBookProgress error:', error);
-    sendError(res, 'Failed to save progress', error.message, 500);
+    sendServerError(res, 'Failed to save progress', error, 'PROGRESS_SAVE_FAILED');
   }
 };
 
@@ -1150,7 +1150,7 @@ export const getBookAudio = async (req: Request, res: Response): Promise<void> =
     sendSuccess(res, { tracks }, 'Book audio tracks retrieved');
   } catch (error: any) {
     console.error('getBookAudio error:', error);
-    sendError(res, 'Failed to get audio tracks', error.message, 500);
+    sendServerError(res, 'Failed to get audio tracks', error, 'AUDIO_FETCH_FAILED');
   }
 };
 
@@ -1225,7 +1225,7 @@ export const generateBookAudio = async (req: Request, res: Response): Promise<vo
     sendSuccess(res, { tracks: createdTracks }, 'Audio synchronization generated successfully');
   } catch (error: any) {
     console.error('generateBookAudio error:', error);
-    sendError(res, 'Failed to generate audio track', error.message, 500);
+    sendServerError(res, 'Failed to generate audio track', error, 'AUDIO_GENERATE_FAILED');
   }
 };
 
@@ -1253,6 +1253,6 @@ export const deleteBook = async (req: Request, res: Response): Promise<void> => 
     sendSuccess(res, { id }, 'Book deleted successfully');
   } catch (error: any) {
     console.error('deleteBook error:', error);
-    sendError(res, 'Failed to delete book', error.message, 500);
+    sendServerError(res, 'Failed to delete book', error, 'BOOK_DELETE_FAILED');
   }
 };

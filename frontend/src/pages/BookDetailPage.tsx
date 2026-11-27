@@ -98,6 +98,10 @@ export const BookDetailPage: React.FC = () => {
 
   const handleSummarize = async () => {
     if (!book) return;
+    if (!isAuthenticated) {
+      navigate('/login', { state: { from: { pathname: `/book/${book.id}` } } });
+      return;
+    }
     setSummaryLoading(true);
     try {
       const res = await aiService.summarizeBookComplete(book.id);
@@ -109,6 +113,10 @@ export const BookDetailPage: React.FC = () => {
         setToast({ message: 'AI synthesis complete', type: 'success' });
       }
     } catch (err: any) {
+      if (err?.status === 401 || err?.response?.status === 401) {
+        navigate('/login', { state: { from: { pathname: `/book/${book.id}` } } });
+        return;
+      }
       setToast({ message: err.message || 'Failed to synthesize book', type: 'error' });
     } finally {
       setSummaryLoading(false);
@@ -331,6 +339,50 @@ export const BookDetailPage: React.FC = () => {
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {/* Chapters (from new summary schema) */}
+          {summaryData.chapters && summaryData.chapters.length > 0 && (
+            <div>
+              <h4 className="text-xs font-bold text-[#8C7355] uppercase tracking-wider mb-2">Chapter Summaries</h4>
+              <div className="space-y-3">
+                {summaryData.chapters.map((ch: { title?: string; chapterNumber?: number; summary?: string }, i: number) => (
+                  <div key={i} className="p-3 rounded-2xl bg-[#FAF7F2] border border-[#E8DFD3]">
+                    <h5 className="text-xs font-bold text-[#2C2421] mb-1">
+                      {ch.title || `Chapter ${ch.chapterNumber || i + 1}`}
+                    </h5>
+                    {ch.summary && (
+                      <p className="text-[11px] text-[#665A4F] leading-snug">{ch.summary}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Important Details (from new summary schema) */}
+          {summaryData.importantDetails && summaryData.importantDetails.length > 0 && (
+            <div>
+              <h4 className="text-xs font-bold text-[#8C7355] uppercase tracking-wider mb-2">Important Details</h4>
+              <ul className="space-y-1.5">
+                {summaryData.importantDetails.map((detail: string, i: number) => (
+                  <li key={i} className="flex items-start gap-2 text-xs sm:text-sm text-[#665A4F]">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#8C7355] shrink-0 mt-1.5" />
+                    <span>{detail}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* Conclusion (from new summary schema) */}
+          {summaryData.conclusion && (
+            <div>
+              <h4 className="text-xs font-bold text-[#8C7355] uppercase tracking-wider mb-2">Conclusion</h4>
+              <p className="font-serif-literata text-xs sm:text-sm text-[#2C2421] leading-relaxed bg-[#FAF7F2] border border-[#E8DFD3] rounded-2xl p-4">
+                {summaryData.conclusion}
+              </p>
             </div>
           )}
 

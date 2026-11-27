@@ -221,14 +221,9 @@ export interface AdminStats {
 }
 
 export interface UserDashboardData {
-  stats: {
-    booksRead: number;
-    booksSaved: number;
-    summaries: number;
-    quizzesCompleted: number;
-    bookmarks: number;
-    notes: number;
-  };
+  /** Backend sends `statistics`; legacy type uses `stats`. Both are accepted. */
+  statistics?: Record<string, number>;
+  stats?: Record<string, number>;
   continueReading: {
     bookId: string;
     title: string;
@@ -238,10 +233,18 @@ export interface UserDashboardData {
     chapterTitle?: string | null;
     contentBlockId?: string | null;
     currentPage: number;
+    /** Backend sends `pageNumber` (alias). */
+    pageNumber?: number;
     progressPercentage: number;
+    /** Backend sends `percent` (alias). */
+    percent?: number;
     lastReadAt: string;
+    /** Backend sends `lastRead` (alias). */
+    lastRead?: string;
   }[];
-  myLibrary: Book[];
-  recentBookmarks: Bookmark[];
-  recentNotes: Note[];
+  myLibrary?: Book[];
+  /** Backend sends `recommendedBooks` instead of `myLibrary` from the dashboard endpoint. */
+  recommendedBooks?: Book[];
+  recentBookmarks?: Bookmark[];
+  recentNotes?: Note[];
 }

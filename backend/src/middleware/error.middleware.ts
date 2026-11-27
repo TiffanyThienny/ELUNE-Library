@@ -32,10 +32,11 @@ export const errorHandler = (
     return;
   }
 
-  const message = err.message || 'Internal server error';
-  const errorDetails = process.env.NODE_ENV === 'development' ? err.stack : undefined;
+  const isDev = process.env.NODE_ENV === 'development';
+  const message = isDev && err?.message ? err.message : 'Internal server error';
+  const errorDetails = isDev ? err?.stack || message : 'INTERNAL_ERROR';
 
-  sendError(res, message, errorDetails || message, statusCode);
+  sendError(res, message, errorDetails, statusCode);
 };
 
 export const notFoundHandler = (req: Request, res: Response): void => {

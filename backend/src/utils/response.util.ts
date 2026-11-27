@@ -32,3 +32,21 @@ export const sendError = (
     error: error || message
   });
 };
+
+/**
+ * Send a 5xx response without leaking internal database, filesystem, or stack
+ * details outside local development.
+ */
+export const sendServerError = (
+  res: Response,
+  publicMessage: string,
+  err: unknown,
+  code: string = 'INTERNAL_ERROR',
+  statusCode: number = 500
+): Response => {
+  const detail =
+    process.env.NODE_ENV === 'development' && err instanceof Error && err.message
+      ? err.message
+      : code;
+  return sendError(res, publicMessage, detail, statusCode);
+};

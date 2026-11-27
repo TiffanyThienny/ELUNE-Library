@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { aiService } from '../services/ai.service';
 import { prisma } from '../config/prisma';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { ensureBookAccess } from '../utils/bookAccess.util';
 import { narrationService } from '../services/narration.service';
 import { publicJob } from '../services/summary-job.store';
@@ -125,7 +125,7 @@ export const getBookChatHistory = async (req: Request, res: Response): Promise<v
     sendSuccess(res, { chats }, 'Chat history retrieved');
   } catch (error: any) {
     console.error('getBookChatHistory error:', error);
-    sendError(res, 'Failed to fetch chat history', error.message, 500);
+    sendServerError(res, 'Failed to fetch chat history', error, 'CHAT_HISTORY_FAILED');
   }
 };
 
@@ -144,7 +144,7 @@ export const generateFlashcards = async (req: Request, res: Response): Promise<v
       return;
     }
     console.error('generateFlashcards error:', error);
-    sendError(res, 'Failed to generate flashcards', error.message, 500);
+    sendServerError(res, 'Failed to generate flashcards', error, 'FLASHCARDS_FAILED');
   }
 };
 
@@ -154,15 +154,17 @@ export const getFlashcards = async (req: Request, res: Response): Promise<void> 
 
     if (!(await ensureBookAccess(req, res, bookId))) return;
 
+    // Filter by userId when authenticated so users only see their own generated content
+    const userId = req.user?.id;
     const flashcards = await prisma.flashcard.findMany({
-      where: { bookId },
+      where: { bookId, ...(userId ? { userId } : {}) },
       orderBy: { createdAt: 'desc' }
     });
 
     sendSuccess(res, { flashcards }, 'Flashcards retrieved');
   } catch (error: any) {
     console.error('getFlashcards error:', error);
-    sendError(res, 'Failed to fetch flashcards', error.message, 500);
+    sendServerError(res, 'Failed to fetch flashcards', error, 'FLASHCARDS_FETCH_FAILED');
   }
 };
 
@@ -181,7 +183,7 @@ export const generateQuiz = async (req: Request, res: Response): Promise<void> =
       return;
     }
     console.error('generateQuiz error:', error);
-    sendError(res, 'Failed to generate quiz', error.message, 500);
+    sendServerError(res, 'Failed to generate quiz', error, 'QUIZ_FAILED');
   }
 };
 
@@ -191,8 +193,10 @@ export const getQuiz = async (req: Request, res: Response): Promise<void> => {
 
     if (!(await ensureBookAccess(req, res, bookId))) return;
 
+    // Filter by userId when authenticated so users only see their own generated content
+    const userId = req.user?.id;
     const quizzes = await prisma.quiz.findMany({
-      where: { bookId },
+      where: { bookId, ...(userId ? { userId } : {}) },
       orderBy: { createdAt: 'desc' }
     });
 
@@ -215,7 +219,7 @@ export const getQuiz = async (req: Request, res: Response): Promise<void> => {
     sendSuccess(res, { quiz: parsedQuizzes }, 'Quiz retrieved');
   } catch (error: any) {
     console.error('getQuiz error:', error);
-    sendError(res, 'Failed to fetch quiz', error.message, 500);
+    sendServerError(res, 'Failed to fetch quiz', error, 'QUIZ_FETCH_FAILED');
   }
 };
 
@@ -231,7 +235,7 @@ export const generateMindMap = async (req: Request, res: Response): Promise<void
       return;
     }
     console.error('generateMindMap error:', error);
-    sendError(res, 'Failed to generate mind map', error.message, 500);
+    sendServerError(res, 'Failed to generate mind map', error, 'MINDMAP_FAILED');
   }
 };
 
@@ -276,5 +280,35 @@ export const getNarrationAudio = async (req: Request, res: Response): Promise<vo
   } catch (error: any) {
     console.error('getNarrationAudio error:', error?.name || error);
     sendError(res, 'Failed to serve narration audio', 'NARRATION_FAILED', 500);
+  }
+};
+
+/**
+ * Read-only narration job status (no AI trigger). Used by the frontend to poll
+ * progress after the initial POST without re-triggering synthesis.
+ */
+export const getNarrationStatus = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { bookId } = req.params;
+    if (!(await ensureBookAccess(req, res, bookId))) return;
+    // Attempt a zero-wait narrate: if synthesis is running, we get { state:'running', ... };
+    // if already done, we get the full result. waitMs=0 ensures immediate return.
+    const outcome = await narrationService.narrateBookSummary(bookId, req.user?.id, 0);
+    if ('state' in outcome) {
+      sendSuccess(res, outcome, `Narration in progress: ${outcome.chunksDone} of ${outcome.chunksTotal} parts done`, 202);
+    } else {
+      sendSuccess(res, {
+        ...outcome,
+        audioUrl: `/api/ai/narration/book/${encodeURIComponent(bookId)}/audio?h=${outcome.hash}`,
+        kind: 'generated-audio-file',
+      }, outcome.cached ? 'Narration audio ready (cached)' : 'Narration audio ready');
+    }
+  } catch (error: any) {
+    if (error?.statusCode && error?.code) {
+      sendError(res, error.message, error.code, error.statusCode);
+      return;
+    }
+    console.error('getNarrationStatus error:', error?.name || error);
+    sendError(res, 'Failed to check narration status', 'NARRATION_STATUS_FAILED', 500);
   }
 };

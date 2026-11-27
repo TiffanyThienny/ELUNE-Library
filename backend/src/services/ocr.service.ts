@@ -67,6 +67,21 @@ export interface OcrJobStatus {
 const jobs = new Map<string, OcrJobStatus>();
 let activeBookId: string | null = null;
 
+/** Simple in-memory queue: when another book is being OCR'd, enqueue instead of rejecting. */
+const pendingQueue: { book: { id: string; fileUrl: string | null; totalPages: number }; range: { fromPage?: number; toPage?: number } }[] = [];
+
+/** Process the next queued OCR job, if any. Called when the current job finishes. */
+async function processNextQueued(): Promise<void> {
+  if (activeBookId) return; // still busy
+  const next = pendingQueue.shift();
+  if (!next) return;
+  try {
+    await ocrService.start(next.book, next.range);
+  } catch (err: any) {
+    console.error(`[OCR QUEUE] Failed to start queued OCR for book ${next.book.id}:`, err?.message || err);
+  }
+}
+
 // ---------- engine discovery ----------
 
 let tesseractPathCache: string | null | undefined;
@@ -374,6 +389,8 @@ async function processBook(bookId: string, pdfPath: string, targets: number[]): 
   } finally {
     job.finishedAt = new Date().toISOString();
     activeBookId = null;
+    // Process next queued OCR job, if any.
+    void processNextQueued();
   }
 }
 
@@ -410,7 +427,25 @@ export const ocrService = {
     const existing = jobs.get(book.id);
     if (existing?.state === 'running') return existing;
     if (activeBookId && activeBookId !== book.id) {
-      throw Object.assign(new Error('Another book is being processed with OCR. Try again when it finishes.'), { statusCode: 409, code: 'OCR_BUSY' });
+      // Queue the job instead of rejecting it outright.
+      const alreadyQueued = pendingQueue.some((q) => q.book.id === book.id);
+      if (!alreadyQueued) {
+        pendingQueue.push({ book, range });
+      }
+      const position = pendingQueue.findIndex((q) => q.book.id === book.id) + 1;
+      const queuedStatus: OcrJobStatus = {
+        state: 'running',
+        bookId: book.id,
+        pagesDone: 0,
+        totalPages: book.totalPages,
+        pagesWithText: 0,
+        targetPages: 0,
+        engine: ocrEngineName(),
+        startedAt: new Date().toISOString(),
+        error: `Queued at position ${position}. Waiting for another book to finish OCR.`,
+      };
+      jobs.set(book.id, queuedStatus);
+      return queuedStatus;
     }
     const pdfPath = resolvePdfPath(book.fileUrl);
     await ensurePageRecords(book, pdfPath);

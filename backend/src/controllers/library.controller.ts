@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/prisma';
 import { formatBookForResponse } from './book.controller';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { canUserAccessBook } from '../utils/permission.util';
 
 export const getLibrary = async (req: Request, res: Response): Promise<void> => {
@@ -62,7 +62,7 @@ export const getLibrary = async (req: Request, res: Response): Promise<void> => 
     sendSuccess(res, { library: libraryItems }, 'Personal library retrieved');
   } catch (error: any) {
     console.error('getLibrary error:', error);
-    sendError(res, 'Failed to fetch personal library', error.message, 500);
+    sendServerError(res, 'Failed to fetch personal library', error, 'LIBRARY_FETCH_FAILED');
   }
 };
 
@@ -104,7 +104,7 @@ export const addToLibrary = async (req: Request, res: Response): Promise<void> =
     sendSuccess(res, userBook, 'Book added to personal library', 201);
   } catch (error: any) {
     console.error('addToLibrary error:', error);
-    sendError(res, 'Failed to add book to library', error.message, 500);
+    sendServerError(res, 'Failed to add book to library', error, 'LIBRARY_ADD_FAILED');
   }
 };
 
@@ -128,7 +128,7 @@ export const removeFromLibrary = async (req: Request, res: Response): Promise<vo
     sendSuccess(res, { bookId }, 'Book removed from personal library');
   } catch (error: any) {
     console.error('removeFromLibrary error:', error);
-    sendError(res, 'Failed to remove book from library', error.message, 500);
+    sendServerError(res, 'Failed to remove book from library', error, 'LIBRARY_REMOVE_FAILED');
   }
 };
 
@@ -171,6 +171,6 @@ export const toggleFavorite = async (req: Request, res: Response): Promise<void>
     sendSuccess(res, { bookId, isFavorite }, `Book favorite status set to ${isFavorite}`);
   } catch (error: any) {
     console.error('toggleFavorite error:', error);
-    sendError(res, 'Failed to toggle favorite status', error.message, 500);
+    sendServerError(res, 'Failed to toggle favorite status', error, 'FAVORITE_TOGGLE_FAILED');
   }
 };

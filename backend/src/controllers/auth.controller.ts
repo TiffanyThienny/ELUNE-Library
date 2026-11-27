@@ -3,24 +3,38 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { prisma } from '../config/prisma';
 import { ENV } from '../config/env';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { Role } from '@prisma/client';
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export const register = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { name, email, password } = req.body;
+    const { name, email, password } = req.body || {};
 
-    if (!name || !email || !password) {
+    if (typeof name !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
       sendError(res, 'Name, email, and password are required', 'VALIDATION_ERROR', 400);
       return;
     }
 
-    if (password.length < 6) {
-      sendError(res, 'Password must be at least 6 characters long', 'VALIDATION_ERROR', 400);
+    const trimmedName = name.trim();
+    const normalizedEmail = email.toLowerCase().trim();
+
+    if (trimmedName.length < 2 || trimmedName.length > 100) {
+      sendError(res, 'Name must be between 2 and 100 characters', 'VALIDATION_ERROR', 400);
       return;
     }
 
-    const normalizedEmail = email.toLowerCase().trim();
+    if (!EMAIL_RE.test(normalizedEmail) || normalizedEmail.length > 254) {
+      sendError(res, 'Please enter a valid email address', 'VALIDATION_ERROR', 400);
+      return;
+    }
+
+    if (password.length < 6 || password.length > 128) {
+      sendError(res, 'Password must be between 6 and 128 characters long', 'VALIDATION_ERROR', 400);
+      return;
+    }
+
     const existing = await prisma.user.findUnique({
       where: { email: normalizedEmail }
     });
@@ -33,11 +47,11 @@ export const register = async (req: Request, res: Response): Promise<void> => {
     const passwordHash = await bcrypt.hash(password, 10);
     const user = await prisma.user.create({
       data: {
-        name: name.trim(),
+        name: trimmedName,
         email: normalizedEmail,
         passwordHash,
         role: Role.USER,
-        avatar: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name)}`
+        avatar: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(trimmedName)}`
       },
       select: {
         id: true,
@@ -61,15 +75,15 @@ export const register = async (req: Request, res: Response): Promise<void> => {
     );
   } catch (error: any) {
     console.error('Register error:', error);
-    sendError(res, 'Failed to register user', error.message, 500);
+    sendServerError(res, 'Failed to register user', error, 'AUTH_REGISTER_FAILED');
   }
 };
 
 export const login = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
 
-    if (!email || !password) {
+    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
       sendError(res, 'Email and password are required', 'VALIDATION_ERROR', 400);
       return;
     }
@@ -111,7 +125,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
     );
   } catch (error: any) {
     console.error('Login error:', error);
-    sendError(res, 'Failed to log in', error.message, 500);
+    sendServerError(res, 'Failed to log in', error, 'AUTH_LOGIN_FAILED');
   }
 };
 
@@ -151,7 +165,7 @@ export const getMe = async (req: Request, res: Response): Promise<void> => {
     sendSuccess(res, { user }, 'User profile retrieved successfully');
   } catch (error: any) {
     console.error('GetMe error:', error);
-    sendError(res, 'Failed to fetch user profile', error.message, 500);
+    sendServerError(res, 'Failed to fetch user profile', error, 'AUTH_PROFILE_FAILED');
   }
 };
 

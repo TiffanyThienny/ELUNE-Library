@@ -39,8 +39,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } else {
             logout();
           }
-        } catch (err) {
-          logout();
+        } catch (err: any) {
+          // Only clear credentials on explicit 401 (token expired/invalid).
+          // Network errors (offline, DNS, timeout) should NOT log the user out.
+          if (err?.response?.status === 401 || err?.status === 401) {
+            logout();
+          }
         }
       }
       setLoading(false);

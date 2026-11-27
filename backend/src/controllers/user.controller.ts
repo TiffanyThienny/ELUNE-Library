@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/prisma';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { Visibility, BookStatus } from '@prisma/client';
 
 export const getDashboardData = async (req: Request, res: Response): Promise<void> => {
@@ -112,6 +112,6 @@ export const getDashboardData = async (req: Request, res: Response): Promise<voi
     );
   } catch (error: any) {
     console.error('getDashboardData error:', error);
-    sendError(res, 'Failed to fetch dashboard data', error.message, 500);
+    sendServerError(res, 'Failed to fetch dashboard data', error, 'DASHBOARD_FAILED');
   }
 };

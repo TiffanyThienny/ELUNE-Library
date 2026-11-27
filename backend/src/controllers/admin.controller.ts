@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/prisma';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { BookStatus, Visibility, Role, ReviewAction } from '@prisma/client';
 import { withPresentedCover } from '../utils/coverUrl.util';
 
@@ -53,7 +53,7 @@ export const getStatistics = async (_req: Request, res: Response): Promise<void>
     );
   } catch (error: any) {
     console.error('getStatistics error:', error);
-    sendError(res, 'Failed to fetch admin statistics', error.message, 500);
+    sendServerError(res, 'Failed to fetch admin statistics', error, 'ADMIN_STATS_FAILED');
   }
 };
 
@@ -75,7 +75,7 @@ export const getPendingBooks = async (_req: Request, res: Response): Promise<voi
     sendSuccess(res, { books: pending.map(withPresentedCover) }, 'Pending uploads retrieved');
   } catch (error: any) {
     console.error('getPendingBooks error:', error);
-    sendError(res, 'Failed to fetch pending books', error.message, 500);
+    sendServerError(res, 'Failed to fetch pending books', error, 'PENDING_BOOKS_FAILED');
   }
 };
 
@@ -112,7 +112,7 @@ export const approveBook = async (req: Request, res: Response): Promise<void> =>
     sendSuccess(res, { book: withPresentedCover(updatedBook), review: reviewRecord }, 'Book approved and published to Explore');
   } catch (error: any) {
     console.error('approveBook error:', error);
-    sendError(res, 'Failed to approve book', error.message, 500);
+    sendServerError(res, 'Failed to approve book', error, 'APPROVE_FAILED');
   }
 };
 
@@ -120,8 +120,8 @@ export const rejectBook = async (req: Request, res: Response): Promise<void> => 
   try {
     const { id } = req.params;
     const reviewerId = req.user?.id;
-    const { reason, notes } = req.body;
-    const rejectionReason = reason || notes || 'Submission does not meet catalog guidelines.';
+    const { reason, notes, rejectionReason: bodyRejectionReason } = req.body;
+    const rejectionReason = reason || notes || bodyRejectionReason || 'Submission does not meet catalog guidelines.';
 
     const existing = await prisma.book.findUnique({ where: { id } });
     if (!existing) {
@@ -151,14 +151,14 @@ export const rejectBook = async (req: Request, res: Response): Promise<void> => 
     sendSuccess(res, { book: withPresentedCover(updatedBook), review: reviewRecord }, 'Book has been rejected with feedback');
   } catch (error: any) {
     console.error('rejectBook error:', error);
-    sendError(res, 'Failed to reject book', error.message, 500);
+    sendServerError(res, 'Failed to reject book', error, 'REJECT_FAILED');
   }
 };
 
 export const reviewBook = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { action, notes, reason } = req.body;
+    const { action, notes, reason, rejectionReason: bodyRejectionReason } = req.body;
     const reviewerId = req.user?.id;
 
     if (!reviewerId) {
@@ -181,7 +181,7 @@ export const reviewBook = async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    const rejectionReason = isApproved ? null : (reason || notes || 'Submission does not meet catalog guidelines.');
+    const rejectionReason = isApproved ? null : (reason || notes || bodyRejectionReason || 'Submission does not meet catalog guidelines.');
 
     const [updatedBook, reviewRecord] = await prisma.$transaction([
       prisma.book.update({
@@ -209,7 +209,7 @@ export const reviewBook = async (req: Request, res: Response): Promise<void> => 
     );
   } catch (error: any) {
     console.error('reviewBook error:', error);
-    sendError(res, 'Failed to review book', error.message, 500);
+    sendServerError(res, 'Failed to review book', error, 'REVIEW_FAILED');
   }
 };
 
@@ -236,7 +236,7 @@ export const toggleBookVisibility = async (req: Request, res: Response): Promise
     sendSuccess(res, { book: withPresentedCover(updated) }, `Book visibility updated to ${newVisibility}`);
   } catch (error: any) {
     console.error('toggleBookVisibility error:', error);
-    sendError(res, 'Failed to update visibility', error.message, 500);
+    sendServerError(res, 'Failed to update visibility', error, 'VISIBILITY_FAILED');
   }
 };
 
@@ -262,7 +262,7 @@ export const getAllBooks = async (req: Request, res: Response): Promise<void> =>
     sendSuccess(res, { books: books.map(withPresentedCover) }, 'All books retrieved');
   } catch (error: any) {
     console.error('getAllBooks error:', error);
-    sendError(res, 'Failed to fetch books', error.message, 500);
+    sendServerError(res, 'Failed to fetch books', error, 'ADMIN_BOOKS_FAILED');
   }
 };
 
@@ -291,7 +291,7 @@ export const getUsers = async (_req: Request, res: Response): Promise<void> => {
     sendSuccess(res, { users }, 'Users list retrieved');
   } catch (error: any) {
     console.error('getUsers error:', error);
-    sendError(res, 'Failed to retrieve users', error.message, 500);
+    sendServerError(res, 'Failed to retrieve users', error, 'ADMIN_USERS_FAILED');
   }
 };
 
@@ -314,6 +314,6 @@ export const updateUserRole = async (req: Request, res: Response): Promise<void>
     sendSuccess(res, { user: updated }, `User role updated to ${role}`);
   } catch (error: any) {
     console.error('updateUserRole error:', error);
-    sendError(res, 'Failed to update user role', error.message, 500);
+    sendServerError(res, 'Failed to update user role', error, 'USER_ROLE_FAILED');
   }
 };

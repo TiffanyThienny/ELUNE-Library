@@ -47,20 +47,24 @@ export const UserDashboardPage: React.FC = () => {
     return <LoadingState message="Preparing your reading sanctuary..." fullPage />;
   }
 
-  const stats = data?.stats || {
+  const stats = data?.statistics || data?.stats || {
     booksRead: 0,
+    booksInProgress: 0,
     booksSaved: 0,
+    summariesCount: 0,
     summaries: 0,
+    bookmarksCount: 0,
     bookmarks: 0,
+    notesCount: 0,
     notes: 0,
   };
 
   const statCards = [
-    { label: 'Books Saved', value: stats.booksSaved, icon: BookOpen, color: 'text-stone-800' },
-    { label: 'Active Progress', value: stats.booksRead, icon: TrendingUp, color: 'text-amber-800' },
-    { label: 'Bookmarks', value: stats.bookmarks, icon: Bookmark, color: 'text-[#8C7355]' },
-    { label: 'Reflective Notes', value: stats.notes, icon: FileText, color: 'text-emerald-800' },
-    { label: 'AI Summaries', value: stats.summaries, icon: Sparkles, color: 'text-indigo-800' },
+    { label: 'Books Saved', value: stats.booksSaved || 0, icon: BookOpen, color: 'text-stone-800' },
+    { label: 'Active Progress', value: stats.booksInProgress || stats.booksRead || 0, icon: TrendingUp, color: 'text-amber-800' },
+    { label: 'Bookmarks', value: stats.bookmarksCount || stats.bookmarks || 0, icon: Bookmark, color: 'text-[#8C7355]' },
+    { label: 'Reflective Notes', value: stats.notesCount || stats.notes || 0, icon: FileText, color: 'text-emerald-800' },
+    { label: 'AI Summaries', value: stats.summariesCount || stats.summaries || 0, icon: Sparkles, color: 'text-indigo-800' },
   ];
 
   return (
@@ -204,7 +208,7 @@ export const UserDashboardPage: React.FC = () => {
                       <p className="text-xs text-[#665A4F]">{item.author}</p>
                     </div>
                     <span className="text-[10px] font-mono text-[#8C7355] bg-[#FAF7F2] border border-[#E8DFD3] px-2 py-0.5 rounded-lg shrink-0">
-                      Page {item.currentPage}
+                      Page {item.currentPage || item.pageNumber || 1}
                     </span>
                   </div>
 
@@ -214,13 +218,13 @@ export const UserDashboardPage: React.FC = () => {
                     </p>
                   )}
 
-                  <ProgressBar progress={item.progressPercentage} label="Book Progress" />
+                  <ProgressBar progress={item.progressPercentage ?? item.percent ?? 0} label="Book Progress" />
                 </div>
 
                 <div className="mt-4 pt-3 border-t border-[#F2ECE1] flex items-center justify-between">
                   <span className="text-[10px] text-[#A69888] flex items-center gap-1">
                     <Clock className="w-3 h-3" />
-                    Last read {new Date(item.lastReadAt).toLocaleDateString()}
+                    Last read {new Date(item.lastReadAt || item.lastRead || Date.now()).toLocaleDateString()}
                   </span>
                   <Link
                     to={`/read/${item.bookId}`}
@@ -256,9 +260,9 @@ export const UserDashboardPage: React.FC = () => {
           </Link>
         </div>
 
-        {data?.myLibrary && data.myLibrary.length > 0 ? (
+        {(data?.myLibrary || data?.recommendedBooks) && (data?.myLibrary || data?.recommendedBooks)!.length > 0 ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
-            {data.myLibrary.slice(0, 5).map((book) => (
+            {(data?.myLibrary || data?.recommendedBooks)!.slice(0, 5).map((book) => (
               <BookCard key={book.id} book={book} />
             ))}
           </div>

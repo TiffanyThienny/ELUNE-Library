@@ -353,6 +353,9 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
   }
 
   if (isMissingBinary || error) {
+    // On production (server-hosted books), show a server-appropriate error message
+    // instead of a local file picker that won't work on mobile.
+    const isServerHosted = fileUrl && !fileUrl.startsWith('blob:') && !fileUrl.startsWith('file:');
     return (
       <div className="py-12 px-6 text-center space-y-5 bg-[#FAF7F2] rounded-3xl p-8 border border-[#E8DFD3] max-w-xl mx-auto my-6 shadow-xs">
         <div className="w-14 h-14 rounded-2xl bg-amber-100/80 text-amber-900 flex items-center justify-center mx-auto border border-amber-200 shadow-2xs">
@@ -360,10 +363,12 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
         </div>
         <div className="space-y-2">
           <h3 className="font-serif-literata text-xl font-bold text-[#2C2421]">
-            Halaman PDF Siap Ditampilkan
+            {isServerHosted ? 'PDF Could Not Be Loaded' : 'Halaman PDF Siap Ditampilkan'}
           </h3>
           <p className="text-xs sm:text-sm text-[#665A4F] max-w-md mx-auto leading-relaxed">
-            Untuk membaca dan melihat visualisasi halaman buku ini secara utuh, silakan muat file PDF dokumen dari perangkat Anda satu kali. File akan langsung disimpan di browser untuk dibaca seterusnya.
+            {isServerHosted
+              ? 'The PDF file for this book could not be loaded from the server. Please try again or contact the administrator.'
+              : 'Untuk membaca dan melihat visualisasi halaman buku ini secara utuh, silakan muat file PDF dokumen dari perangkat Anda satu kali. File akan langsung disimpan di browser untuk dibaca seterusnya.'}
           </p>
           {error && (
             <p role="alert" className="text-xs text-red-700">
@@ -372,23 +377,33 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
           )}
         </div>
 
-        <div>
-          <label className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-[#2C2421] hover:bg-[#433832] text-white text-xs font-semibold cursor-pointer transition-all shadow-xs hover:scale-[1.02]">
-            <Upload className="w-4 h-4" />
-            <span>Pilih File PDF untuk Membaca</span>
-            <input
-              type="file"
-              accept=".pdf"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) {
-                  initPdf(file);
-                }
-              }}
-            />
-          </label>
-        </div>
+        {isServerHosted ? (
+          <button
+            type="button"
+            onClick={() => initPdf()}
+            className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-[#2C2421] hover:bg-[#433832] text-white text-xs font-semibold cursor-pointer transition-all shadow-xs"
+          >
+            Try again
+          </button>
+        ) : (
+          <div>
+            <label className="inline-flex items-center gap-2 px-6 py-3 rounded-2xl bg-[#2C2421] hover:bg-[#433832] text-white text-xs font-semibold cursor-pointer transition-all shadow-xs hover:scale-[1.02]">
+              <Upload className="w-4 h-4" />
+              <span>Pilih File PDF untuk Membaca</span>
+              <input
+                type="file"
+                accept=".pdf"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    initPdf(file);
+                  }
+                }}
+              />
+            </label>
+          </div>
+        )}
       </div>
     );
   }
@@ -440,7 +455,7 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
       </div>
 
       {/* Main Canvas Viewer */}
-      <div className="relative bg-[#FAF7F2] border border-[#E8DFD3] rounded-3xl p-4 sm:p-8 flex flex-col items-center justify-center min-h-[600px] overflow-auto shadow-inner">
+      <div className="relative bg-[#FAF7F2] border border-[#E8DFD3] rounded-3xl p-4 sm:p-8 flex flex-col items-center justify-center min-h-[380px] sm:min-h-[600px] overflow-auto shadow-inner">
         {rendering && (
           <div className="absolute inset-0 bg-[#FAF7F2]/60 backdrop-blur-2xs flex items-center justify-center z-10 rounded-3xl">
             <div className="flex items-center gap-2 bg-white px-4 py-2 rounded-xl border border-[#E8DFD3] shadow-xs text-xs font-semibold text-[#8C7355]">

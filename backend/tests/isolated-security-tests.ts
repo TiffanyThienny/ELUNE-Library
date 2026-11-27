@@ -1414,7 +1414,10 @@ async function main() {
     await runTest(`F-07 guest cannot read private ${label} (${method} ${url})`, async () => {
       const res = await fetch(`${baseUrl}${url}`, { method });
       const text = await res.text();
-      assert(res.status === 403, `Expected 403, got ${res.status}`);
+      // POST AI endpoints require authenticateJwt → guests get 401.
+      // GET AI endpoints use optionalAuth → guests get 403 (access denied on private book).
+      const expected = method === 'POST' ? 401 : 403;
+      assert(res.status === expected, `Expected ${expected}, got ${res.status}`);
       assert(!text.includes('PRIVATE-CONTENT-MARKER'), 'Private content leaked in response');
     });
   }

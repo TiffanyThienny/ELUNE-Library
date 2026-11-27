@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/prisma';
-import { sendSuccess, sendError } from '../utils/response.util';
+import { sendSuccess, sendError, sendServerError } from '../utils/response.util';
 import { ensureBookAccess, ensureParagraphAnchorAccess } from '../utils/bookAccess.util';
 
 export const getBookBookmarks = async (req: Request, res: Response): Promise<void> => {
@@ -28,7 +28,7 @@ export const getBookBookmarks = async (req: Request, res: Response): Promise<voi
     sendSuccess(res, { bookmarks }, 'Bookmarks retrieved');
   } catch (error: any) {
     console.error('getBookBookmarks error:', error);
-    sendError(res, 'Failed to retrieve bookmarks', error.message, 500);
+    sendServerError(res, 'Failed to retrieve bookmarks', error, 'BOOKMARKS_FETCH_FAILED');
   }
 };
 
@@ -78,7 +78,7 @@ export const getAllUserBookmarks = async (req: Request, res: Response): Promise<
     sendSuccess(res, { bookmarks: formatted }, 'All user bookmarks retrieved');
   } catch (error: any) {
     console.error('getAllUserBookmarks error:', error);
-    sendError(res, 'Failed to fetch bookmarks', error.message, 500);
+    sendServerError(res, 'Failed to fetch bookmarks', error, 'BOOKMARKS_ALL_FAILED');
   }
 };
 
@@ -123,7 +123,7 @@ export const createBookmark = async (req: Request, res: Response): Promise<void>
     sendSuccess(res, bookmark, 'Bookmark saved per paragraph', 201);
   } catch (error: any) {
     console.error('createBookmark error:', error);
-    sendError(res, 'Failed to create bookmark', error.message, 500);
+    sendServerError(res, 'Failed to create bookmark', error, 'BOOKMARK_CREATE_FAILED');
   }
 };
 
@@ -158,6 +158,6 @@ export const deleteBookmark = async (req: Request, res: Response): Promise<void>
     sendSuccess(res, { id: bookmarkId }, 'Bookmark deleted');
   } catch (error: any) {
     console.error('deleteBookmark error:', error);
-    sendError(res, 'Failed to delete bookmark', error.message, 500);
+    sendServerError(res, 'Failed to delete bookmark', error, 'BOOKMARK_DELETE_FAILED');
   }
 };
