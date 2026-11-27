@@ -5,13 +5,16 @@ import path from 'path';
 import { ENV } from './config/env';
 import apiRoutes from './routes';
 import { errorHandler, notFoundHandler } from './middleware/error.middleware';
-import { apiLimiter } from './middleware/rateLimiter.middleware';
+import { apiLimiter, statusPollLimiter } from './middleware/rateLimiter.middleware';
 import { sendError } from './utils/response.util';
 import { prisma } from './config/prisma';
 import { isPublicBook, verifyCoverSignature } from './utils/coverUrl.util';
 
 export const createApp = (): Express => {
   const app = express();
+  // Behind a hosting proxy (Render, Railway, Fly, nginx) the client IP is in X-Forwarded-For.
+  // Without this every visitor shares the proxy's IP and one rate-limit bucket. Off locally.
+  if (ENV.TRUST_PROXY) app.set('trust proxy', ENV.TRUST_PROXY);
 
   // 1. Security Headers
   app.use(
@@ -61,7 +64,7 @@ export const createApp = (): Express => {
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
   // 4. Rate Limiting
-  app.use('/api', apiLimiter);
+  app.use('/api', statusPollLimiter, apiLimiter);
 
   // 5. Static uploads directory for public assets (cover images only).
   // Book documents must never be served statically: PRIVATE / PENDING / REJECTED

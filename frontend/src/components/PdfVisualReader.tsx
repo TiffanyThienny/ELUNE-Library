@@ -3,9 +3,10 @@ import * as pdfjsLib from 'pdfjs-dist';
 // @ts-ignore
 import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.js?url';
 import { getLocalPdfFile, saveLocalPdfFile, removeLocalPdfFile } from '../utils/localBookStorage';
-import { API_BASE_URL } from '../services/api';
+import { API_BASE_URL, IS_DEMO_MOCK_MODE, isApiReachableFromPage } from '../services/api';
+import { getDemoBookAccess } from '../services/mockFallback';
 import { useAuth } from '../context/AuthContext';
-import { classifyAccessProbe, decideCachedPdfUse, AccessProbeResult } from '../utils/pdfCachePolicy';
+import { classifyAccessProbe, decideCachedPdfUse, resolveAccessAuthority, AccessProbeResult } from '../utils/pdfCachePolicy';
 
 type PdfErrorKind = 'denied' | 'missing' | 'network' | 'invalid';
 
@@ -25,8 +26,17 @@ function classifyPdfLoadError(err: any): PdfErrorKind {
   return 'network';
 }
 
-/** Ask the server whether this user may still read the book (small JSON endpoint). */
+/**
+ * Ask whether this user may still read the book. Demo-store books are decided
+ * by the demo store; everything else by the server (small JSON endpoint).
+ */
 async function probeBookAccess(bookId: string, token: string | null): Promise<AccessProbeResult> {
+  const authority = resolveAccessAuthority({
+    demoMode: IS_DEMO_MOCK_MODE,
+    demoAccess: IS_DEMO_MOCK_MODE ? getDemoBookAccess(bookId) : 'unknown',
+    serverReachable: isApiReachableFromPage(),
+  });
+  if (authority !== 'ask-server') return authority;
   try {
     const res = await fetch(`${API_BASE_URL}/api/books/${encodeURIComponent(bookId)}/processing-status`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -59,6 +69,8 @@ interface PdfVisualReaderProps {
   initialPage?: number;
   /** Called whenever the viewer's page changes, with the PDF's real page count. */
   onPageChange?: (page: number, totalPages: number) => void;
+  /** External navigation (note "Jump", bookmark): a new nonce moves the viewer to `page`. */
+  pageRequest?: { page: number; nonce: number } | null;
 }
 
 export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
@@ -67,6 +79,7 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
   totalPages: propTotalPages,
   initialPage = 1,
   onPageChange,
+  pageRequest,
 }) => {
   const [currentPage, setCurrentPage] = useState<number>(initialPage);
   const [totalPages, setTotalPages] = useState<number>(propTotalPages || 1);
@@ -187,6 +200,13 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
       loadSeqRef.current++; // invalidate any in-flight load for the previous book
     };
   }, [bookId, fileUrl, userId]);
+
+  // Navigate on an external request once the document is loaded (clamped to its range).
+  useEffect(() => {
+    if (!pageRequest || loading || !pdfDocRef.current) return;
+    const max = pdfDocRef.current.numPages || 1;
+    setCurrentPage(Math.min(Math.max(1, pageRequest.page), max));
+  }, [pageRequest?.nonce, loading]);
 
   // Report every real page change immediately (independent of whether the page
   // render finishes or is cancelled by a quicker navigation).

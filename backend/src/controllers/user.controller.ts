@@ -101,7 +101,7 @@ export const getDashboardData = async (req: Request, res: Response): Promise<voi
           id: b.id,
           title: b.title,
           author: b.author,
-          category: b.category?.name || 'General',
+          category: b.category?.name || 'Uncategorized',
           coverBg: b.coverBg,
           coverTextColor: b.coverTextColor,
           description: b.description,

@@ -1,13 +1,30 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { ENV } from '../config/env';
 import { prisma } from '../config/prisma';
-import { retrievalService } from './retrieval.service';
+import { retrievalService, verifyCitations } from './retrieval.service';
+import { createHash } from 'node:crypto';
+import { classifyGeminiError, geminiError } from './gemini.util';
+import { checkSummaryGrounding, FULL_TEXT_COVERAGE, type GroundingReport } from './summary-grounding';
+import { GoogleAIFileManager, FileState } from '@google/generative-ai/server';
+import { existsSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { summaryJobStore, type SummaryJobStatus } from './summary-job.store';
+import { narrationService } from './narration.service';
 
+/**
+ * Full-book summary. Sections: Book Overview (quickOverview), Chapter-by-Chapter Summary
+ * (chapters), Key Concepts (importantConcepts), Important Details and Examples
+ * (importantDetails), Key Takeaways, Conclusion. `mainIdeas` only exists in summaries
+ * saved before the chapter structure (still displayed and narrated as saved).
+ */
 export interface GeneratedSummary {
   quickOverview: string;
-  mainIdeas: string[];
-  keyTakeaways: string[];
+  chapters?: { title: string; summary: string }[];
   importantConcepts: { title: string; explanation: string }[];
+  importantDetails?: string[];
+  keyTakeaways: string[];
+  conclusion?: string;
+  mainIdeas?: string[];
 }
 
 export interface BookSummaryResult extends GeneratedSummary {
@@ -16,37 +33,152 @@ export interface BookSummaryResult extends GeneratedSummary {
   model?: string;
   fallbackReason?: string;
   cached?: boolean;
+  /** What part of the book the summary is based on (every page with text). */
+  coverage?: SummaryCoverage;
+  /** What Gemini was given: the book's extracted/OCR page text, or the original PDF file. */
+  input?: 'text' | 'pdf';
+  /** Result of the grounding check the summary passed before it was saved. */
+  grounding?: GroundingReport;
+  /** The summaries row (set once saved). */
+  summaryId?: string;
+  savedAt?: string;
 }
 
-export const SUMMARY_CHUNK_CHARS = 12000;
-export const SUMMARY_MAX_CHUNKS = 12;
+/** 'auto' = the original PDF, falling back to the stored page text; 'text' / 'pdf' force one input. */
+export type SummaryInput = 'auto' | 'text' | 'pdf';
+/** Gemini Files API limits for PDF input. */
+export const PDF_INPUT_MAX_BYTES = 50 * 1024 * 1024;
+export const PDF_INPUT_MAX_PAGES = 1000;
+
+export interface SummaryCoverage { parts: number; fromPage: number; toPage: number; pagesWithText: number; characters: number }
+export interface SummaryProgress {
+  /** Real stage of the job (persisted in summary_jobs.status). */
+  stage: SummaryJobStatus;
+  phase: 'reading' | 'parts' | 'combining';
+  /** Parts actually summarized so far / parts in total (text input); 0/1 -> 1/1 for one PDF request. */
+  done: number;
+  total: number;
+  reused: number;
+}
+/** Progress callback; `note` is a server-only diagnostic line, `geminiFile` the uploaded file name (cleanup after a crash). */
+export type SummaryProgressFn = (p: Partial<SummaryProgress> & { note?: string; geminiFile?: string | null; input?: 'text' | 'pdf' }) => void;
+interface RuntimeSummaryJob { jobId?: string; promise: Promise<BookSummaryResult>; progress: SummaryProgress; settled: boolean; result?: BookSummaryResult; error?: any }
+
+/** Failures of the PDF input after which the stored page text may still produce a summary. */
+const PDF_FALLBACK_CODES = new Set(['PDF_PROCESSING_FAILED', 'PDF_UNREADABLE', 'AI_INVALID_RESPONSE', 'AI_UNGROUNDED_SUMMARY', 'AI_SERVICE_UNAVAILABLE', 'AI_TIMEOUT', 'AI_BAD_REQUEST', 'AI_PROVIDER_ERROR']);
+/** Provider answers worth waiting out and retrying (each attempt is one request). */
+const RETRYABLE_CODES = new Set(['AI_RATE_LIMITED', 'AI_OVERLOADED', 'AI_SERVICE_UNAVAILABLE']);
+/** A long PDF takes Gemini minutes to read: one PDF request may take this long. */
+export const PDF_REQUEST_TIMEOUT_MS = 600000;
+
+const typedError = (message: string, statusCode: number, code: string, extra: Record<string, any> = {}) =>
+  Object.assign(new Error(message), { statusCode, code, ...extra });
+
+/** Characters of book text per summarized part (~15k tokens): well inside Gemini limits. */
+export const SUMMARY_CHUNK_CHARS = 60000;
+/** More partial summaries than this are first merged in groups (hierarchical reduce). */
+export const SUMMARY_REDUCE_GROUP = 20;
+/** The summary request waits this long, then answers 202 with progress; the job keeps running. */
+export const SUMMARY_WAIT_MS = 20000;
+
+export interface SummaryChunk { index: number; fromPage: number; toPage: number; text: string }
 
 /**
- * Split ordered book sections into bounded text chunks. If the book needs more
- * than `maxChunks`, chunks are sampled evenly across the whole book so the
- * summary still covers beginning, middle and end.
+ * Split the book's page texts (in page order) into bounded parts. EVERY page is
+ * included, nothing is sampled or skipped; each part knows its page range and
+ * carries page markers so the model sees where the text comes from.
  */
-export function chunkSectionsForSummary(
-  sections: { title: string; text: string }[],
-  chunkChars: number,
-  maxChunks: number
-): string[] {
-  const chunks: string[] = [];
+export function chunkPagesForSummary(pages: { pageNumber: number; text: string }[], chunkChars = SUMMARY_CHUNK_CHARS): SummaryChunk[] {
+  const chunks: SummaryChunk[] = [];
   let buf = '';
-  for (const s of sections) {
-    let rest = `${s.title}: ${s.text}`;
+  let from = 0;
+  let to = 0;
+  const flush = () => {
+    if (buf.trim()) chunks.push({ index: chunks.length, fromPage: from, toPage: to, text: buf.trim() });
+    buf = '';
+    from = 0;
+  };
+  for (const page of pages) {
+    let rest = `[p. ${page.pageNumber}] ${page.text.replace(/\s+/g, ' ').trim()} `;
     while (rest.length > 0) {
+      if (!from) from = page.pageNumber;
+      to = page.pageNumber;
       const room = chunkChars - buf.length;
-      buf += rest.slice(0, room) + ' ';
+      buf += rest.slice(0, room);
       rest = rest.slice(room);
-      if (buf.length >= chunkChars) { chunks.push(buf.trim()); buf = ''; }
+      if (buf.length >= chunkChars) flush();
     }
   }
-  if (buf.trim()) chunks.push(buf.trim());
-  if (chunks.length <= maxChunks) return chunks;
-  const step = chunks.length / maxChunks;
-  return Array.from({ length: maxChunks }, (_, i) => chunks[Math.floor(i * step)]);
+  flush();
+  return chunks;
 }
+
+/** Rules shared by every full-book summary prompt (text and PDF input). */
+const SUMMARY_RULES = `Rules:
+- Every statement must come from the book's content. Never write a statement based only on the title, the author or the file name.
+- Do not write generic advice or motivational statements (e.g. about reading habits or reflection) unless the book itself says them.
+- Do not invent chapters, people, concepts, arguments or takeaways. If the material says nothing for a field, give fewer items rather than filling it.
+- Use the book's own names, terms and language.
+- Cover the WHOLE book: list its chapters in the book's order, from the first to the last, and cite pages from its beginning to its end.
+- Fill EVERY field: 4-8 importantConcepts, 5-10 importantDetails (concrete examples, cases, people, dates or figures from the book), 4-8 keyTakeaways and a conclusion. None of them may be empty.
+- End every sentence of every field with the page(s) it comes from, as (p. N) or (pp. N, M). Only cite pages that the material actually shows.`;
+
+const SUMMARY_JSON_SHAPE = `{
+  "quickOverview": "Book overview: 4-6 sentences on what this specific book contains and argues (p. N)",
+  "chapters": [{"title": "chapter or part title as printed in the book (if there is no heading: Pages N-M)", "summary": "2-4 sentences on what this chapter says (p. N)"}],
+  "importantConcepts": [{"title": "term as used in the book", "explanation": "what the book says about it (p. N)"}],
+  "importantDetails": ["a concrete detail, example, case, person, date or figure the book gives (p. N)"],
+  "keyTakeaways": ["takeaway the book itself states or demonstrates (p. N)"],
+  "conclusion": "2-4 sentences on how the book ends and what it concludes (p. N)"
+}`;
+
+/** Gemini returns JSON directly (no Markdown fences); the shape is described in the prompt. */
+const str = (description: string) => ({ type: 'string', description });
+const strList = (description: string, minItems: number) => ({ type: 'array', minItems, items: { type: 'string' }, description });
+/**
+ * Structured output for the full-book summary. A prompt alone was not enough: in 3 of 3 real
+ * runs (2026-11-26) Gemini left importantDetails and keyTakeaways empty. With a schema the
+ * fields are required and arrays have a minimum size. `readable` lets Gemini say that a PDF's
+ * pages cannot be read (checked before anything else, so nothing is accepted from such a PDF).
+ */
+export const SUMMARY_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    readable: { type: 'boolean', description: 'false ONLY if the pages are blank or unreadable' },
+    quickOverview: str('Book overview: 4-6 sentences on what this book contains and argues, each ending with (p. N)'),
+    importantConcepts: {
+      type: 'array', minItems: 3, description: 'Key concepts, as named in the book',
+      items: { type: 'object', properties: { title: str('term as used in the book'), explanation: str('what the book says about it, ending with (p. N)') }, required: ['title', 'explanation'] },
+    },
+    importantDetails: strList('Concrete details, examples, cases, people, dates or figures from the book, each ending with (p. N)', 3),
+    keyTakeaways: strList('Takeaways the book itself states or demonstrates, each ending with (p. N)', 3),
+    chapters: {
+      type: 'array', minItems: 1, description: 'Every chapter in the book order, first to last',
+      items: { type: 'object', properties: { title: str('chapter title as printed in the book, or "Pages N-M" if there is no heading'), summary: str('2-4 sentences, each ending with (p. N)') }, required: ['title', 'summary'] },
+    },
+    conclusion: str('How the book ends and what it concludes, ending with (p. N)'),
+  },
+  required: ['quickOverview', 'importantConcepts', 'importantDetails', 'keyTakeaways', 'chapters', 'conclusion'],
+  propertyOrdering: ['readable', 'quickOverview', 'importantConcepts', 'importantDetails', 'keyTakeaways', 'chapters', 'conclusion'],
+};
+
+/** Gemini returns JSON that follows SUMMARY_RESPONSE_SCHEMA (no Markdown fences). */
+const JSON_OUTPUT = { responseMimeType: 'application/json', responseSchema: SUMMARY_RESPONSE_SCHEMA } as any;
+
+/** Parse a model answer as JSON; a malformed answer is a typed AI_INVALID_RESPONSE. */
+function parseModelJson(raw: string): any {
+  let cleaned = (raw || '').trim();
+  cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    throw typedError('Gemini answered, but the summary was not valid JSON.', 502, 'AI_INVALID_RESPONSE');
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// v2: part prompts ask for page citations; older stored parts (without citations) are not reused.
+const partKey = (model: string, text: string) => createHash('sha256').update(`v2|${model}|${text}`).digest('hex').slice(0, 32);
 
 export interface GeneratedFlashcard {
   question: string;
@@ -63,6 +195,27 @@ export interface GeneratedQuiz {
 export interface MindMapNode {
   title: string;
   children: MindMapNode[];
+}
+
+/** Typed, user-safe AI errors (messages never contain keys or provider payloads). */
+export const aiNotConfiguredError = () =>
+  Object.assign(
+    new Error('AI is not configured on the server: set GEMINI_API_KEY in backend/.env (and GEMINI_MODEL if needed), then restart the backend.'),
+    { statusCode: 503, code: 'AI_NOT_CONFIGURED' }
+  );
+
+const aiProviderError = (err: any, what: string) => geminiError(err, what);
+
+/** Sentinel the model is told to return when the passages do not answer the question. */
+export const NOT_IN_BOOK = 'NOT_IN_BOOK';
+
+export interface QaResult {
+  /** The AI answer (citations verified), or null when the book does not answer the question. */
+  answer: string | null;
+  found: boolean;
+  /** Pages actually cited in the answer AND present in the retrieved context. */
+  sources: { page: number; chapterTitle: string }[];
+  message?: string;
 }
 
 export class AIService {
@@ -97,38 +250,250 @@ export class AIService {
     return cleaned.trim();
   }
 
+  /** Jobs running in THIS process, one per book (their state is also in summary_jobs). */
+  private summaryJobs = new Map<string, RuntimeSummaryJob>();
+
+  /** The book's saved AI summary (latest), or null. Never generates anything. */
+  async getSavedBookSummary(bookId: string): Promise<BookSummaryResult | null> {
+    const rows = await prisma.summary.findMany({
+      where: { bookId, summaryType: 'book' },
+      orderBy: { updatedAt: 'desc' },
+      take: 5,
+    });
+    for (const row of rows || []) {
+      try {
+        const parsed = JSON.parse(row.content);
+        // Only a real AI summary counts; legacy extractive or placeholder rows are ignored.
+        if (parsed && parsed.source === 'ai') {
+          return { ...parsed, cached: true, summaryId: row.id, savedAt: row.updatedAt?.toISOString?.() ?? parsed.savedAt };
+        }
+      } catch { /* unparseable legacy row */ }
+    }
+    return null;
+  }
+
+  /** Job status for the API: the running job of this process, else the latest stored job. */
+  async summaryJobStatus(bookId: string) {
+    return summaryJobStore.latest(bookId);
+  }
+
   /**
-   * Summarize Book (with database caching)
+   * Full-book summary for the API: starts a background job (persisted in summary_jobs)
+   * or joins the one already running for the book, then waits up to `waitMs`. A long
+   * job answers `{ state: 'running', progress, jobId }` and keeps running on the server
+   * independently of the HTTP request; the client polls GET /api/ai/summary/book/:id.
+   * An error of a job that finished in the background is reported once to the next
+   * request (so a polling client never starts a retry loop by itself).
    */
+  async requestBookSummary(
+    bookId: string,
+    userId: string | undefined,
+    forceRefresh: boolean,
+    waitMs = SUMMARY_WAIT_MS
+  ): Promise<{ state: 'done'; summary: BookSummaryResult } | { state: 'running'; progress: SummaryProgress; jobId?: string }> {
+    let job = this.summaryJobs.get(bookId);
+    if (job?.settled) {
+      this.summaryJobs.delete(bookId);
+      // A plain request learns the background outcome once (unless a saved summary can be shown:
+      // the failure stays visible in the job status); an explicit retry (refresh) starts anew.
+      if (job.error && !forceRefresh) {
+        const saved = await this.getSavedBookSummary(bookId);
+        if (saved) return { state: 'done', summary: saved };
+        throw job.error;
+      }
+      if (job.result && !forceRefresh) return { state: 'done', summary: job.result };
+      job = undefined;
+    }
+    if (!job && !forceRefresh) {
+      const saved = await this.getSavedBookSummary(bookId);
+      if (saved) return { state: 'done', summary: saved };
+      job = this.summaryJobs.get(bookId); // another request may have started one meanwhile
+    }
+    if (!job) job = this.launchSummaryJob(bookId, userId);
+
+    const current = job;
+    let timer: NodeJS.Timeout | undefined;
+    const wait = new Promise<'wait'>((r) => { timer = setTimeout(() => r('wait'), waitMs); });
+    try {
+      const outcome = await Promise.race([current.promise.then((r) => ({ r })), wait]);
+      if (outcome === 'wait') return { state: 'running', progress: { ...current.progress }, jobId: current.jobId };
+      if (this.summaryJobs.get(bookId) === current) this.summaryJobs.delete(bookId);
+      return { state: 'done', summary: outcome.r };
+    } catch (err) {
+      if (this.summaryJobs.get(bookId) === current) this.summaryJobs.delete(bookId);
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   /**
-   * Full-book summary (with database caching).
-   *
-   * - Uses the text of EVERY chapter (not just the first few), in order.
-   * - Long books are split into bounded chunks; with Gemini each chunk is
-   *   summarized and the partial summaries are combined (map-reduce).
-   * - Without a working AI provider an explicitly labelled extractive summary
-   *   built from the same text is returned (`source: 'extractive-fallback'`).
-   * - A book with no extractable text throws a typed 422 error instead of
-   *   being "summarized" from its title or description.
-   * - Cached entries without a `source` tag were produced by the old
-   *   placeholder logic and are ignored (regenerated).
+   * Starts the job synchronously (registered before any await, so concurrent requests
+   * in this process join it). The database row's unique activeKey guards across processes.
    */
-  async summarizeBook(bookId: string, userId?: string, forceRefresh = false): Promise<BookSummaryResult> {
-    if (!forceRefresh) {
-      const cached = await prisma.summary.findFirst({
-        where: { bookId, summaryType: 'book' },
-        orderBy: { updatedAt: 'desc' }
+  private launchSummaryJob(bookId: string, userId: string | undefined): RuntimeSummaryJob {
+    const progress: SummaryProgress = { stage: 'QUEUED', phase: 'reading', done: 0, total: 0, reused: 0 };
+    const entry: RuntimeSummaryJob = { progress, settled: false, promise: Promise.resolve(null as any) };
+    entry.promise = (async () => {
+      let row = await summaryJobStore.createActive(bookId, userId);
+      if (!row) {
+        // An active row without a job in this process is a leftover of a crash: close it, start anew.
+        const stale = await summaryJobStore.findActive(bookId);
+        if (stale) {
+          await summaryJobStore.fail(stale.id, {
+            errorCode: 'JOB_INTERRUPTED',
+            errorMessage: 'The summary job was interrupted (the backend stopped). Nothing was saved. Start it again.',
+          });
+        }
+        row = await summaryJobStore.createActive(bookId, userId);
+        if (!row) throw typedError('A summary job for this book is already running.', 409, 'SUMMARY_JOB_RUNNING');
+      }
+      entry.jobId = row.id;
+      return this.runSummaryJob(row.id, bookId, userId, progress);
+    })();
+    entry.promise.then(
+      (r) => { entry.settled = true; entry.result = r; },
+      (e) => { entry.settled = true; entry.error = e; }
+    );
+    // Forget outcomes nobody collected (the summary and the job status are in the database).
+    entry.promise
+      .catch(() => undefined)
+      .finally(() => {
+        const t = setTimeout(() => { if (this.summaryJobs.get(bookId) === entry) this.summaryJobs.delete(bookId); }, 10 * 60 * 1000);
+        t.unref?.();
       });
-      if (cached?.content) {
-        try {
-          const parsed = JSON.parse(cached.content);
-          if (parsed && (parsed.source === 'ai' || parsed.source === 'extractive-fallback')) {
-            return { ...parsed, cached: true };
-          }
-        } catch {
-          // Unparseable legacy cache: regenerate below.
+    this.summaryJobs.set(bookId, entry);
+    return entry;
+  }
+
+  /** Runs one job and records every stage, the outcome and server-only diagnostics. */
+  private async runSummaryJob(jobId: string, bookId: string, userId: string | undefined, progress: SummaryProgress): Promise<BookSummaryResult> {
+    const t0 = Date.now();
+    let stageAt = t0;
+    const diagnostics: any = { model: this.modelName, stages: [{ stage: 'QUEUED', at: new Date(t0).toISOString() }], notes: [] as string[] };
+    let lastPartsWrite = 0;
+    // Status writes are queued: two stage changes a few ms apart must reach the database in
+    // order (concurrent writes could leave an older stage as the stored status).
+    let writes: Promise<void> = Promise.resolve();
+    const write = (data: Record<string, any>) => {
+      const snapshot = JSON.parse(JSON.stringify(data));
+      writes = writes.then(() => summaryJobStore.update(jobId, snapshot)).catch((e: any) => console.warn(`[AI JOB] ${jobId}: status write failed (${e?.code || e?.name || 'error'}).`));
+      return writes;
+    };
+
+    const onProgress: SummaryProgressFn = (p) => {
+      const { note, geminiFile, input, ...rest } = p;
+      if (note) {
+        diagnostics.notes.push(`${new Date().toISOString()} ${note}`);
+        if (diagnostics.notes.length > 50) diagnostics.notes.shift();
+      }
+      if (input) diagnostics.input = input;
+      if (geminiFile !== undefined) void write({ geminiFile });
+      const stageChanged = rest.stage && rest.stage !== progress.stage;
+      Object.assign(progress, rest);
+      if (stageChanged) {
+        const now = Date.now();
+        const prev = diagnostics.stages[diagnostics.stages.length - 1];
+        if (prev) prev.ms = now - stageAt;
+        stageAt = now;
+        diagnostics.stages.push({ stage: progress.stage, at: new Date(now).toISOString() });
+        console.log(`[AI JOB] ${jobId} (book ${bookId}): ${progress.stage}${input ? ` [${input}]` : ''}`);
+        void write({ status: progress.stage, input: diagnostics.input ?? undefined, partsDone: progress.done, partsTotal: progress.total, partsReused: progress.reused, diagnostics });
+      } else if (rest.done !== undefined || rest.total !== undefined) {
+        // Part progress: at most one write per second.
+        if (Date.now() - lastPartsWrite > 1000) {
+          lastPartsWrite = Date.now();
+          void write({ partsDone: progress.done, partsTotal: progress.total, partsReused: progress.reused });
         }
       }
+    };
+
+    const closeStages = () => {
+      const prev = diagnostics.stages[diagnostics.stages.length - 1];
+      if (prev && prev.ms === undefined) prev.ms = Date.now() - stageAt;
+      diagnostics.totalMs = Date.now() - t0;
+    };
+
+    try {
+      const result = await this.summarizeBook(bookId, userId, true, onProgress);
+      closeStages();
+      await writes;
+      await summaryJobStore
+        .complete(jobId, { summaryId: result.summaryId ?? null, input: result.input, model: result.model, diagnostics })
+        .catch((e: any) => console.warn(`[AI JOB] ${jobId}: could not mark COMPLETED (${e?.code || e?.name}).`));
+      console.log(`[AI JOB] ${jobId} (book ${bookId}): COMPLETED in ${Math.round(diagnostics.totalMs / 1000)} s (summary ${result.summaryId ?? 'n/a'}).`);
+      this.autoNarrate(bookId, userId);
+      return result;
+    } catch (err: any) {
+      closeStages();
+      await writes;
+      const typed = err?.statusCode && err?.code;
+      diagnostics.failedDuring = progress.stage;
+      diagnostics.error = { code: err?.code || 'SUMMARY_FAILED', ...(err?.diagnostic || {}), ...(typed ? {} : { internal: String(err?.name || 'Error') }) };
+      await summaryJobStore
+        .fail(jobId, {
+          errorCode: typed ? err.code : 'SUMMARY_FAILED',
+          errorMessage: typed ? err.message : 'The summary could not be generated. Please try again.',
+          diagnostics,
+        })
+        .catch((e: any) => console.warn(`[AI JOB] ${jobId}: could not mark FAILED (${e?.code || e?.name}).`));
+      console.warn(`[AI JOB] ${jobId} (book ${bookId}): FAILED during ${progress.stage}: ${err?.code || err?.name} ${JSON.stringify(err?.diagnostic || {})}`);
+      throw err;
+    }
+  }
+
+  /**
+   * A finished summary gets its narration audio right away: synthesis starts in the
+   * background (waitMs 0, so the summary job never waits on it). A player that asks for
+   * the narration later joins this work or gets the cached file. Failures only log; the
+   * summary is already saved and the narration can be retried from the player.
+   */
+  private autoNarrate(bookId: string, userId: string | undefined): void {
+    narrationService.narrateBookSummary(bookId, userId, 0).then(
+      (r) => console.log(`[TTS] Auto narration for book ${bookId}: ${'state' in r ? `started (${r.chunksTotal} part(s))` : 'already available'}.`),
+      (e: any) => console.warn(`[TTS] Auto narration for book ${bookId} not started: ${e?.code || e?.name || 'error'}${e?.message ? ` (${e.message})` : ''}.`)
+    );
+  }
+
+  /** On startup: mark jobs interrupted by a restart FAILED and delete their uploaded Gemini files. */
+  async recoverInterruptedSummaryJobs(): Promise<number> {
+    const { count, geminiFiles } = await summaryJobStore.recoverInterrupted();
+    if (geminiFiles.length && this.isGeminiConfigured()) {
+      const files = new GoogleAIFileManager(ENV.GEMINI_API_KEY, { baseUrl: ENV.GEMINI_API_BASE });
+      for (const name of geminiFiles) {
+        await files.deleteFile(name).then(
+          () => console.log(`[AI] Deleted PDF ${name} left on Gemini by an interrupted job.`),
+          () => console.warn(`[AI] Could not delete ${name} from Gemini (it expires after 48 h).`)
+        );
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Full-book summary (generation + save). Used by the job runner; with
+   * `forceRefresh = false` a saved AI summary is returned instead.
+   *
+   * Input (SUMMARY_INPUT, default 'auto'):
+   *  - the original PDF first: Gemini reads every page itself (scanned pages too), so
+   *    OCR does not have to be finished, or even started;
+   *  - the stored page text (digital text layer / OCR) as fallback, only when it covers
+   *    the whole book (>= FULL_TEXT_COVERAGE of the pages) and only after PDF-specific
+   *    failures: an overloaded model or a used-up quota is not retried with more requests.
+   *    The text is split into bounded parts (map-reduce), every page is included.
+   *  - The result must pass the grounding check; it is saved only then. No provider or a
+   *    provider failure -> typed error, never a fake or empty summary.
+   */
+  async summarizeBook(
+    bookId: string,
+    userId?: string,
+    forceRefresh = false,
+    onProgress: SummaryProgressFn = () => {},
+    inputOverride?: 'text' | 'pdf'
+  ): Promise<BookSummaryResult> {
+    if (!forceRefresh) {
+      const saved = await this.getSavedBookSummary(bookId);
+      if (saved) return saved;
     }
 
     const book = await prisma.book.findUnique({
@@ -137,60 +502,153 @@ export class AIService {
         chapters: {
           orderBy: { chapterNumber: 'asc' },
           include: {
-            contentBlocks: { select: { text: true }, orderBy: { blockIndex: 'asc' } }
+            contentBlocks: { select: { text: true, pageNumber: true }, orderBy: { blockIndex: 'asc' } }
           }
         }
       }
     });
 
-    if (!book) {
-      throw Object.assign(new Error('Book not found.'), { statusCode: 404, code: 'NOT_FOUND' });
+    if (!book) throw typedError('Book not found.', 404, 'NOT_FOUND');
+
+    // Book order = page order (OCR text of a mixed PDF lives in extra chapters).
+    const byPage = new Map<number, string[]>();
+    for (const c of book.chapters) {
+      for (const b of c.contentBlocks) {
+        const t = (b.text || '').trim();
+        if (!t) continue;
+        if (!byPage.has(b.pageNumber)) byPage.set(b.pageNumber, []);
+        byPage.get(b.pageNumber)!.push(t);
+      }
     }
-    if (book.processingStatus === 'PROCESSING') {
-      throw Object.assign(new Error('This book is still being processed (OCR). Generate the summary when processing has finished.'), { statusCode: 409, code: 'BOOK_PROCESSING' });
+    const pages = [...byPage.entries()].sort((a, b) => a[0] - b[0]).map(([pageNumber, parts]) => ({ pageNumber, text: parts.join(' ') }));
+    const totalChars = pages.reduce((n, p) => n + p.text.length, 0);
+
+    // What Gemini reads (see above). Only a PDF has real pages to measure against: its stored
+    // text is complete when it covers (almost) every page (pages OCR found blank count as
+    // covered). Other books (EPUB / text) have a nominal totalPages; their text IS the book.
+    const pdfExpected = Boolean(book.fileUrl) && (!book.fileType || book.fileType.toUpperCase() === 'PDF') && /\.pdf$/i.test(book.fileUrl || '');
+    const lastTextPage = pages.length ? pages[pages.length - 1].pageNumber : 0;
+    const totalPages = pdfExpected ? book.totalPages || lastTextPage : lastTextPage;
+    let emptyPages = 0;
+    if (pdfExpected) {
+      try { emptyPages = (await prisma.bookPage.count({ where: { bookId, status: 'EMPTY' } })) || 0; } catch { /* no page table rows */ }
     }
+    const textCoverage = totalPages ? Math.min(1, (pages.length + emptyPages) / totalPages) : pages.length ? 1 : 0;
+    const ocrRunning = book.processingStatus === 'PROCESSING';
+    const hasText = totalChars >= 40;
+    const textComplete = hasText && !ocrRunning && (!pdfExpected || textCoverage >= FULL_TEXT_COVERAGE);
+    const pdfPath = this.pdfPathOf(book.fileUrl, book.fileType);
+    const pdfBytes = pdfPath ? statSync(pdfPath).size : 0;
+    const pdfUsable = Boolean(pdfPath) && (!totalPages || totalPages <= PDF_INPUT_MAX_PAGES) && pdfBytes <= PDF_INPUT_MAX_BYTES;
+    const mode: SummaryInput = inputOverride || ENV.SUMMARY_INPUT;
+    // A forced text run accepts partial text (diagnostic comparison, never saved).
+    const textOk = inputOverride === 'text' ? hasText : textComplete;
+    const inputs: ('text' | 'pdf')[] =
+      mode === 'text' ? (textOk ? ['text'] : [])
+        : mode === 'pdf' ? (pdfUsable ? ['pdf'] : [])
+          : [...(pdfUsable ? ['pdf' as const] : []), ...(textOk ? ['text' as const] : [])];
+    const pdfState = pdfPath ? (pdfUsable ? `usable (${pdfBytes} bytes)` : `too large (${pdfBytes} bytes / ${totalPages} pages)`) : pdfExpected ? 'MISSING on disk' : 'none';
+    const textState = `${pages.length}/${totalPages} pages with text${emptyPages ? ` + ${emptyPages} blank` : ''}${ocrRunning ? ', OCR running' : ''}`;
+    console.log(`[AI REQUEST] Full-book summary for book [ID: ${bookId}]: inputs ${inputs.join(' -> ') || 'none'} (mode ${mode}; ${textState}; PDF ${pdfState}; model ${this.modelName})`);
+    onProgress({ note: `inputs ${inputs.join(' -> ') || 'none'}; ${textState}; PDF ${pdfState}` });
 
-    const sections = book.chapters
-      .map((c) => ({ title: c.title, text: c.contentBlocks.map((b) => b.text).join(' ').replace(/\s+/g, ' ').trim() }))
-      .filter((s) => s.text.length > 0);
-    const totalChars = sections.reduce((n, s) => n + s.text.length, 0);
+    // Why the stored text cannot stand in for the book (used in messages).
+    const ocrNote = hasText && !textComplete
+      ? ` The recognized text covers only ${pages.length + emptyPages} of ${totalPages} pages${ocrRunning ? ' (OCR is still running)' : ''}, so it cannot replace the book.`
+      : '';
 
-    console.log(`[AI REQUEST] Full-book summary for book [ID: ${bookId}]: ${sections.length} sections, ${totalChars} characters of extracted text`);
-
-    if (totalChars < 40) {
-      throw Object.assign(
-        new Error(
-          book.isScanned
-            ? 'This PDF is a scanned document without a readable text layer. Run text recognition (OCR) on it first, then generate the summary.'
-            : 'No readable text was extracted from this book, so a summary cannot be generated.'
-        ),
-        { statusCode: 422, code: book.isScanned ? 'NEEDS_OCR' : 'NO_EXTRACTABLE_TEXT' }
+    if (!inputs.length) {
+      if (ocrRunning) {
+        throw typedError('This book is still being processed (OCR) and its original PDF cannot be sent to the AI. Generate the summary when processing has finished.', 409, 'BOOK_PROCESSING');
+      }
+      if (pdfExpected && !pdfPath && mode !== 'text') {
+        throw typedError(`Source PDF unavailable: the original PDF file of this book is missing on the server, so the AI cannot read it.${ocrNote || (hasText ? '' : ' No recognized text is stored either.')}`, 422, 'SOURCE_PDF_UNAVAILABLE');
+      }
+      throw typedError(
+        mode === 'pdf'
+          ? 'The original PDF file of this book is missing or larger than Gemini accepts (50 MB / 1000 pages), so it could not be read.'
+          : book.isScanned
+            ? `This PDF is a scanned document without a readable text layer, and the original PDF could not be sent to the AI (missing or over 50 MB / 1000 pages).${ocrNote || ' Run text recognition (OCR) on it first, then generate the summary.'}`
+            : `No readable text was extracted from this book and the original file could not be read, so a summary cannot be generated.${ocrNote}`,
+        422,
+        book.isScanned || hasText ? 'NEEDS_OCR' : 'NO_EXTRACTABLE_TEXT'
       );
     }
 
-    let summaryResult: BookSummaryResult;
+    if (!this.isGeminiConfigured() || !this.genAI) throw aiNotConfiguredError();
 
-    if (this.isGeminiConfigured() && this.genAI) {
+    const pageTexts = new Map(pages.map((p) => [p.pageNumber, p.text] as [number, string]));
+
+    let summaryResult: BookSummaryResult | undefined;
+    let lastError: any;
+    for (const input of inputs) {
       try {
-        summaryResult = { ...(await this.summarizeWithGemini(book.title, book.author, sections)), source: 'ai', model: this.modelName };
-        console.log(`[AI RESPONSE] Gemini (${this.modelName}) returned a full-book summary.`);
-      } catch (err: any) {
-        // Never surface provider internals or keys; log the class of failure only.
-        const detail = err?.status ? `HTTP ${err.status}` : err?.name || 'request failed';
-        console.warn(`[AI] Gemini summary failed (${detail}); using labelled extractive fallback.`);
-        summaryResult = {
-          ...this.createFallbackBookSummary(book),
-          fallbackReason: `The AI provider request failed (${detail}), so this summary was extracted directly from the book text.`
+        onProgress({ input });
+        const chunks = input === 'text' ? chunkPagesForSummary(pages) : [];
+        const coverage: SummaryCoverage = {
+          parts: chunks.length || 1,
+          fromPage: input === 'text' ? pages[0].pageNumber : 1,
+          toPage: input === 'text' ? pages[pages.length - 1].pageNumber : totalPages,
+          pagesWithText: pages.length,
+          characters: totalChars
         };
+        const generate = input === 'text'
+          ? await this.summarizeWithGemini(bookId, book.title, book.author, chunks, onProgress)
+          : await this.summarizePdfWithGemini(bookId, book.title, book.author, pdfPath!, totalPages, onProgress);
+        // Grounding gate: the summary must come from the book. One retry of the final step
+        // with the reason (or after malformed JSON); a second failure is an error, nothing is saved.
+        let feedback: string | undefined;
+        let checked: ReturnType<typeof checkSummaryGrounding> | undefined;
+        try {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            let draft: GeneratedSummary;
+            try {
+              draft = await generate(feedback);
+            } catch (e: any) {
+              if (e?.code === 'AI_INVALID_RESPONSE' && attempt === 0) {
+                onProgress({ note: `${input}: the answer was not valid JSON, asking once more` });
+                feedback = 'The previous answer was not valid JSON. Return only the JSON object.';
+                continue;
+              }
+              throw e;
+            }
+            onProgress({ stage: 'VALIDATING_SUMMARY' });
+            checked = checkSummaryGrounding(draft, { pageTexts, totalPages, title: book.title, author: book.author });
+            const brief = { ...checked.report, citedPages: checked.report.citedPages.length };
+            console.log(`[AI GROUNDING] ${input} attempt ${attempt + 1}: ${checked.ok ? 'passed' : `failed (${checked.reason})`} ${JSON.stringify(brief)}`);
+            onProgress({ note: `grounding ${input} attempt ${attempt + 1}: ${checked.ok ? 'passed' : `failed (${checked.reason})`} ${JSON.stringify(brief)}` });
+            if (checked.ok) break;
+            feedback = checked.reason;
+          }
+        } finally {
+          await (generate as any).dispose?.(); // uploaded PDF: removed from Gemini right away (also on failure)
+        }
+        if (!checked) throw typedError('Gemini answered twice, but not with a valid summary. Nothing was saved. Please try again.', 502, 'AI_INVALID_RESPONSE');
+        if (!checked.ok) {
+          throw typedError(`Summary could not be verified against the book, so it was not saved: ${checked.reason} Please try again.`, 502, 'AI_UNGROUNDED_SUMMARY');
+        }
+        summaryResult = { ...checked.summary, source: 'ai', model: this.modelName, coverage, input, grounding: checked.report };
+        console.log(`[AI RESPONSE] Gemini (${this.modelName}) returned a grounded full-book summary from ${input} (pages ${coverage.fromPage}-${coverage.toPage}, ${checked.report.citedPages.length} cited pages).`);
+        break;
+      } catch (err: any) {
+        lastError = err?.statusCode && err?.code && !err?.status ? err : aiProviderError(err, 'summary');
+        const more = input !== inputs[inputs.length - 1] && PDF_FALLBACK_CODES.has(lastError.code);
+        console.warn(`[AI] Summary from ${input} failed: ${lastError.code}${more ? '; falling back to the stored page text' : ''}.`);
+        onProgress({ note: `${input} failed: ${lastError.code}${lastError.diagnostic ? ` (${lastError.diagnostic.detail})` : ''}` });
+        if (!more) {
+          // Say why the stored OCR text was not used instead, when that is why nothing else was tried.
+          if (input === 'pdf' && ocrNote && PDF_FALLBACK_CODES.has(lastError.code)) lastError.message = `${lastError.message}${ocrNote}`;
+          throw lastError;
+        }
       }
-    } else {
-      summaryResult = {
-        ...this.createFallbackBookSummary(book),
-        fallbackReason: 'No AI provider is configured (GEMINI_API_KEY is missing or a placeholder), so this summary was extracted directly from the book text.'
-      };
     }
+    if (!summaryResult) throw lastError;
 
-    await prisma.summary.create({
+    // A forced-input run is a diagnostic comparison: returned, not saved as the book's summary.
+    if (inputOverride) return summaryResult;
+
+    onProgress({ stage: 'SAVING_SUMMARY' });
+    const saved: any = await prisma.summary.create({
       data: {
         userId: userId || null,
         bookId,
@@ -199,42 +657,251 @@ export class AIService {
       }
     });
 
-    return summaryResult;
+    return { ...summaryResult, summaryId: saved?.id, savedAt: saved?.createdAt?.toISOString?.() };
   }
 
-  /** Map-reduce summary over bounded chunks so long books never exceed one request. */
+  /**
+   * One Gemini call. Per-minute rate limits and short provider outages (503 overloaded,
+   * 500 internal) are waited out (Google's suggested retry delay, capped) and retried a
+   * few times; every other failure (invalid key, quota used up, ...) is thrown at once.
+   */
+  private async generateText(model: any, prompt: string, what: string, onProgress?: SummaryProgressFn): Promise<string> {
+    return this.withRetry(async () => (await model.generateContent(prompt)).response.text().trim(), what, onProgress);
+  }
+
+  /** Runs one Gemini call (text, PDF upload or PDF request) with the retry policy above. */
+  private async withRetry<T>(call: () => Promise<T>, what: string, onProgress?: SummaryProgressFn): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await call();
+      } catch (err: any) {
+        const c = classifyGeminiError(err, what);
+        if (RETRYABLE_CODES.has(c.code) && attempt < 3) {
+          const hint = /retryDelay"?\s*:\s*"?(\d+(?:\.\d+)?)s/.exec(`${JSON.stringify(err?.errorDetails || '')} ${err?.message || ''}`);
+          const waitS = Math.min(65, hint ? Math.ceil(parseFloat(hint[1])) + 1 : 10 * (attempt + 1));
+          console.warn(`[AI] ${what}: ${c.code} (${c.detail}), retrying in ${waitS} s (attempt ${attempt + 2}/4).`);
+          onProgress?.({ note: `${what}: ${c.code} (${c.detail}), retry ${attempt + 2}/4 in ${waitS} s` });
+          await sleep(waitS * 1000);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  /** Map-reduce summary over bounded parts so a long book never goes into one request. */
   private async summarizeWithGemini(
+    bookId: string,
     title: string,
     author: string,
-    sections: { title: string; text: string }[]
-  ): Promise<GeneratedSummary> {
-    const model = this.genAI!.getGenerativeModel({ model: this.modelName });
-    const chunks = chunkSectionsForSummary(sections, SUMMARY_CHUNK_CHARS, SUMMARY_MAX_CHUNKS);
-    console.log(`[CHUNKING] ${chunks.length} chunk(s) of up to ${SUMMARY_CHUNK_CHARS} chars for model ${this.modelName}`);
+    chunks: SummaryChunk[],
+    onProgress: SummaryProgressFn
+  ): Promise<(feedback?: string) => Promise<GeneratedSummary>> {
+    const model = this.genAI!.getGenerativeModel({ model: this.modelName }, { timeout: ENV.GEMINI_TIMEOUT_MS, baseUrl: ENV.GEMINI_API_BASE });
+    const jsonModel = this.genAI!.getGenerativeModel({ model: this.modelName, generationConfig: JSON_OUTPUT }, { timeout: Math.max(ENV.GEMINI_TIMEOUT_MS, 180000), baseUrl: ENV.GEMINI_API_BASE });
+    console.log(`[CHUNKING] ${chunks.length} part(s) of up to ${SUMMARY_CHUNK_CHARS} chars for model ${this.modelName}`);
+
+    // Partial summaries already stored for exactly this text + model are reused.
+    const stored = new Map<string, string>();
+    try {
+      const rows = await prisma.summary.findMany({ where: { bookId, summaryType: 'book-part' }, select: { content: true } });
+      for (const r of rows || []) {
+        try {
+          const j = JSON.parse(r.content);
+          if (j?.key && typeof j.text === 'string' && j.text) stored.set(j.key, j.text);
+        } catch { /* skip unreadable row */ }
+      }
+    } catch { /* cache is best effort */ }
 
     const partials: string[] = [];
-    for (let i = 0; i < chunks.length; i++) {
-      const res = await model.generateContent(
-        `Summarize part ${i + 1} of ${chunks.length} of the book "${title}" by ${author}. ` +
-          `Use only the text below. Write 4-6 sentences in the same language as the text.\n\n${chunks[i]}`
-      );
-      partials.push(res.response.text().trim());
+    let reused = 0;
+    onProgress({ stage: 'ANALYZING_CONTENT', phase: 'parts', done: 0, total: chunks.length, reused: 0 });
+    for (const chunk of chunks) {
+      const key = partKey(this.modelName, chunk.text);
+      let text = stored.get(key);
+      if (text) {
+        reused++;
+      } else {
+        text = await this.generateText(
+          model,
+          `Summarize part ${chunk.index + 1} of ${chunks.length} (pages ${chunk.fromPage}-${chunk.toPage}) of the book "${title}" by ${author}. ` +
+            `Use only the text below; [p. N] marks where page N starts. Write 5-8 sentences in the same language as the text and keep names, places and terms exactly as written. ` +
+            `If a chapter or part heading appears in the text, name it as written. ` +
+            `End every sentence with the page(s) it comes from, written as (p. N), using the [p. N] markers. Do not add anything that is not in the text.\n\n${chunk.text}`,
+          `summary part ${chunk.index + 1}`,
+          onProgress
+        );
+        if (!text) throw typedError('The AI provider returned an empty partial summary.', 502, 'AI_PROVIDER_ERROR');
+        // Output of a local test endpoint (GEMINI_API_BASE) is never cached: it is not Gemini.
+        if (ENV.GEMINI_API_BASE === 'https://generativelanguage.googleapis.com') try {
+          await prisma.summary.create({
+            data: {
+              bookId,
+              userId: null,
+              summaryType: 'book-part',
+              content: JSON.stringify({ key, index: chunk.index, fromPage: chunk.fromPage, toPage: chunk.toPage, model: this.modelName, text })
+            }
+          });
+        } catch { /* cache is best effort */ }
+      }
+      partials.push(`[Pages ${chunk.fromPage}-${chunk.toPage}] ${text}`);
+      onProgress({ done: partials.length, reused });
     }
 
-    const combined = await model.generateContent(`You are the AI literary companion for the reading app Elunè.
+    // Hierarchical reduce: merge consecutive partial summaries in groups until few remain.
+    onProgress({ stage: 'GENERATING_SUMMARY', phase: 'combining' });
+    let level = partials;
+    while (level.length > SUMMARY_REDUCE_GROUP) {
+      const next: string[] = [];
+      for (let i = 0; i < level.length; i += 10) {
+        const group = level.slice(i, i + 10);
+        const first = group[0].match(/^\[Pages (\d+)-/)?.[1] || '';
+        const last = group[group.length - 1].match(/^\[Pages \d+-(\d+)\]/)?.[1] || '';
+        const merged = await this.generateText(
+          model,
+          `Merge these consecutive section summaries of the book "${title}" into one summary of 6-10 sentences. Use only the information below, in the same language. Keep chapter headings and the (p. N) citations.\n\n${group.join('\n\n')}`,
+          'summary merge',
+          onProgress
+        );
+        next.push(`[Pages ${first}-${last}] ${merged}`);
+      }
+      level = next;
+    }
+
+    return async (feedback?: string) => {
+      onProgress({ stage: 'GENERATING_SUMMARY' });
+      const combined = await this.generateText(jsonModel, `You are the AI literary companion for the reading app Elunè.
 Combine these partial summaries of the book "${title}" by ${author} into ONE coherent full-book summary.
-Use only information from the partial summaries. Write in the same language as the partial summaries.
+Together they cover the whole book in page order. Use only information from the partial summaries. Write in the same language as the partial summaries.
+The title and author above come from the app and may be placeholders; if the summaries name the real title or author, use those.
+${SUMMARY_RULES}${feedback ? `\nA previous attempt was rejected because: ${feedback} Fix that.` : ''}
 Return ONLY valid JSON matching exactly:
-{
-  "quickOverview": "3-5 sentence overview of the whole book",
-  "mainIdeas": ["...", "...", "..."],
-  "keyTakeaways": ["...", "...", "..."],
-  "importantConcepts": [{"title": "...", "explanation": "..."}]
-}
+${SUMMARY_JSON_SHAPE}
 
 Partial summaries:
-${partials.map((p, i) => `[Part ${i + 1}] ${p}`).join('\n\n')}`);
-    return JSON.parse(this.cleanJsonResponse(combined.response.text()));
+${level.join('\n\n')}`, 'summary', onProgress);
+      return parseModelJson(combined);
+    };
+  }
+
+  /** Absolute path of the stored PDF (only multer-generated names inside UPLOAD_DIR), or null. */
+  private pdfPathOf(fileUrl: string | null | undefined, fileType?: string | null): string | null {
+    if (!fileUrl || (fileType && fileType.toUpperCase() !== 'PDF')) return null;
+    const name = path.basename(fileUrl);
+    if (!/^book-[\w-]+\.pdf$/i.test(name)) return null;
+    const p = path.join(ENV.UPLOAD_DIR, name);
+    return existsSync(p) ? p : null;
+  }
+
+  /**
+   * Direct PDF input: the original PDF is uploaded to the Gemini Files API (private
+   * to this API key, deleted right after the request and on any failure, otherwise it
+   * expires after 48 h) and Gemini reads every page itself, scanned pages included.
+   */
+  private async summarizePdfWithGemini(
+    bookId: string,
+    title: string,
+    author: string,
+    pdfPath: string,
+    totalPages: number,
+    onProgress: SummaryProgressFn
+  ): Promise<(feedback?: string) => Promise<GeneratedSummary>> {
+    const files = new GoogleAIFileManager(ENV.GEMINI_API_KEY, { baseUrl: ENV.GEMINI_API_BASE });
+    // A long PDF takes Gemini minutes to read.
+    const model = this.genAI!.getGenerativeModel(
+      { model: this.modelName, generationConfig: JSON_OUTPUT },
+      { timeout: Math.max(ENV.GEMINI_TIMEOUT_MS, PDF_REQUEST_TIMEOUT_MS), baseUrl: ENV.GEMINI_API_BASE }
+    );
+    // File-level failures (rejected upload, processing failed) mean "this PDF", not "this model".
+    const pdfFailure = (err: any, what: string) => {
+      const c = classifyGeminiError(err, what);
+      if (c.code === 'AI_BAD_REQUEST' || c.code === 'AI_MODEL_UNAVAILABLE' || c.code === 'AI_PROVIDER_ERROR') {
+        return typedError(`PDF processing failed: Gemini could not accept or process the PDF file (${c.detail}).`, 422, 'PDF_PROCESSING_FAILED', {
+          diagnostic: { detail: c.detail, httpStatus: c.httpStatus, providerStatus: c.providerStatus, providerMessage: c.providerMessage, what },
+        });
+      }
+      return geminiError(err, what);
+    };
+
+    onProgress({ stage: 'UPLOADING', phase: 'reading', done: 0, total: 1, reused: 0 });
+    const bytes = statSync(pdfPath).size;
+    console.log(`[AI REQUEST] Uploading the original PDF of book [ID: ${bookId}] (${bytes} bytes, ${totalPages} pages) to the Gemini Files API`);
+    const tUp = Date.now();
+    let upload;
+    try {
+      upload = await this.withRetry(() => files.uploadFile(pdfPath, { mimeType: 'application/pdf', displayName: `elune-book-${bookId}` }), 'PDF upload', onProgress);
+    } catch (err) {
+      throw pdfFailure(err, 'PDF upload');
+    }
+    let file = upload.file;
+    onProgress({ geminiFile: file.name, note: `uploaded ${bytes} bytes as ${file.name} in ${Math.round((Date.now() - tUp) / 1000)} s` });
+    let disposed = false;
+    const cleanup = async () => {
+      if (disposed) return;
+      disposed = true;
+      await files.deleteFile(file.name).then(
+        () => { console.log(`[AI] Deleted uploaded PDF ${file.name} from Gemini.`); onProgress({ geminiFile: null }); },
+        (e: any) => console.warn(`[AI] Could not delete uploaded PDF ${file.name} (expires after 48 h): ${e?.status || e?.name}`)
+      );
+    };
+    try {
+      onProgress({ stage: 'READING_PDF' });
+      const tRead = Date.now();
+      for (let i = 0; file.state === FileState.PROCESSING && i < 150; i++) {
+        await sleep(2000);
+        try {
+          file = await files.getFile(file.name);
+        } catch (err) {
+          throw pdfFailure(err, 'PDF processing');
+        }
+      }
+      onProgress({ note: `Gemini file state ${file.state} after ${Math.round((Date.now() - tRead) / 1000)} s` });
+      if (file.state !== FileState.ACTIVE) {
+        throw typedError(
+          file.state === FileState.PROCESSING
+            ? 'PDF processing failed: Gemini was still processing the PDF after 5 minutes.'
+            : 'PDF processing failed: Gemini could not process the PDF file.',
+          422, 'PDF_PROCESSING_FAILED', { diagnostic: { detail: `file state ${file.state}`, what: 'PDF processing' } }
+        );
+      }
+    } catch (err) {
+      await cleanup();
+      throw err;
+    }
+
+    const generate = async (feedback?: string) => {
+      onProgress({ stage: 'GENERATING_SUMMARY' });
+      const tGen = Date.now();
+      let res;
+      try {
+        res = await this.withRetry(() => model.generateContent([
+          { fileData: { mimeType: 'application/pdf', fileUri: file.uri } },
+          {
+            text: `You are the AI literary companion for the reading app Elunè. The attached PDF is the complete book stored in the app as "${title}" by ${author} (${totalPages} pages).
+The app's title and author may be placeholders: if the book itself shows its real title and author, use those.
+Read the pages themselves (scanned pages included) and summarize the WHOLE book, beginning to end. Write in the language the book is written in.
+Page numbers in citations are positions in this PDF file (the first page of the file is p. 1), NOT the numbers printed on the pages.
+If the pages are blank or unreadable, set "readable" to false (the other fields are then ignored); otherwise set it to true.
+${SUMMARY_RULES}${feedback ? `\nA previous attempt was rejected because: ${feedback} Fix that.` : ''}
+Return ONLY valid JSON matching exactly:
+${SUMMARY_JSON_SHAPE}`
+          }
+        ]), 'PDF summary', onProgress);
+      } catch (err: any) {
+        // 400 on a request that carries the file = Gemini cannot use this PDF.
+        if (classifyGeminiError(err, 'PDF summary').code === 'AI_BAD_REQUEST') throw pdfFailure(err, 'PDF summary');
+        throw err;
+      }
+      const usage = (res.response as any)?.usageMetadata;
+      onProgress({ note: `PDF summary answered in ${Math.round((Date.now() - tGen) / 1000)} s${usage ? ` (prompt ${usage.promptTokenCount} tokens, output ${usage.candidatesTokenCount} tokens)` : ''}` });
+      const parsed = parseModelJson(res.response.text());
+      if (parsed?.readable === false) {
+        throw typedError('PDF processing failed: Gemini reported that the pages of this PDF are blank or unreadable, so no summary was generated.', 422, 'PDF_UNREADABLE');
+      }
+      onProgress({ done: 1 });
+      return parsed;
+    };
+    return Object.assign(generate, { dispose: cleanup });
   }
 
   /**
@@ -247,9 +914,10 @@ ${partials.map((p, i) => `[Part ${i + 1}] ${p}`).join('\n\n')}`);
       });
       if (cached) {
         try {
-          return JSON.parse(cached.content);
+          const parsed = JSON.parse(cached.content);
+          if (parsed && parsed.source === 'ai') return parsed;
         } catch {
-          return { summary: cached.content, keyPoints: [] };
+          // Unparseable legacy cache: regenerate below.
         }
       }
     }
@@ -258,12 +926,12 @@ ${partials.map((p, i) => `[Part ${i + 1}] ${p}`).join('\n\n')}`);
       where: { id: chapterId },
       include: {
         book: true,
-        contentBlocks: { select: { text: true }, orderBy: { blockIndex: 'asc' } }
+        contentBlocks: { select: { text: true, pageNumber: true }, orderBy: { blockIndex: 'asc' } }
       }
     });
 
     if (!chapter) {
-      throw new Error(`Chapter with id ${chapterId} not found`);
+      throw Object.assign(new Error('Chapter not found.'), { statusCode: 404, code: 'NOT_FOUND' });
     }
 
     const chapterText = chapter.contentBlocks.map((b) => b.text).join('\n\n');
@@ -278,12 +946,32 @@ ${partials.map((p, i) => `[Part ${i + 1}] ${p}`).join('\n\n')}`);
       );
     }
 
-    let result: { summary: string; keyPoints: string[] };
+    if (!this.isGeminiConfigured() || !this.genAI) throw aiNotConfiguredError();
 
-    if (this.isGeminiConfigured() && this.genAI) {
-      try {
-        const model = this.genAI.getGenerativeModel({ model: this.modelName });
-        const prompt = `Summarize Chapter ${chapter.chapterNumber} ("${chapter.title}") from the book "${chapter.book.title}" by ${chapter.book.author}.
+    let result: { summary: string; keyPoints: string[]; source: 'ai'; coverage?: { fromPage: number; toPage: number; characters: number; parts: number } };
+    try {
+      const model = this.genAI.getGenerativeModel({ model: this.modelName }, { timeout: ENV.GEMINI_TIMEOUT_MS, baseUrl: ENV.GEMINI_API_BASE });
+      // The WHOLE chapter is used: one request when it fits, otherwise its parts are
+      // summarized first and the chapter summary is written from those.
+      const parts = chunkPagesForSummary(
+        [...chapter.contentBlocks].sort((a, b) => a.pageNumber - b.pageNumber).map((b) => ({ pageNumber: b.pageNumber, text: b.text }))
+      );
+      let content: string;
+      if (parts.length <= 1) {
+        content = parts[0]?.text || chapterText;
+      } else {
+        const partials: string[] = [];
+        for (const part of parts) {
+          partials.push(`[Pages ${part.fromPage}-${part.toPage}] ` + (await this.generateText(
+            model,
+            `Summarize this part (pages ${part.fromPage}-${part.toPage}) of the chapter "${chapter.title}" of the book "${chapter.book.title}". Use only the text below, in the same language, 5-8 sentences.\n\n${part.text}`,
+            'chapter summary part'
+          )));
+        }
+        content = `Summaries of the consecutive parts of this chapter:\n${partials.join('\n\n')}`;
+      }
+      const prompt = `Summarize Chapter ${chapter.chapterNumber} ("${chapter.title}") from the book "${chapter.book.title}" by ${chapter.book.author}.
+Use only the chapter content below; [p. N] marks where page N starts. Write in the same language as the content.
 Return ONLY valid JSON matching this exact structure:
 {
   "summary": "Concise summary of the chapter content",
@@ -291,17 +979,15 @@ Return ONLY valid JSON matching this exact structure:
 }
 
 Chapter Content:
-${chapterText.slice(0, 5000)}`;
-
-        const genRes = await model.generateContent(prompt);
-        const jsonStr = this.cleanJsonResponse(genRes.response.text());
-        result = JSON.parse(jsonStr);
-      } catch (err) {
-        console.warn('Gemini chapter summary failed, using content fallback:', err);
-        result = extractiveChapterSummary(chapter.contentBlocks.map((b) => b.text));
-      }
-    } else {
-      result = extractiveChapterSummary(chapter.contentBlocks.map((b) => b.text));
+${content}`;
+      const pagesOf = chapter.contentBlocks.map((b) => b.pageNumber);
+      result = {
+        ...JSON.parse(this.cleanJsonResponse(await this.generateText(model, prompt, 'chapter summary'))),
+        source: 'ai',
+        coverage: { fromPage: Math.min(...pagesOf), toPage: Math.max(...pagesOf), characters: chapterText.length, parts: Math.max(1, parts.length) }
+      };
+    } catch (err: any) {
+      throw aiProviderError(err, 'chapter summary');
     }
 
     // Cache to DB
@@ -327,7 +1013,7 @@ ${chapterText.slice(0, 5000)}`;
    * answer). The context comes only from this book's extracted/OCR text, with
    * page references so the model can cite them.
    */
-  async askBookQuestion(bookId: string, question: string, userId: string): Promise<string> {
+  async askBookQuestion(bookId: string, question: string, userId: string): Promise<QaResult> {
     const book = await prisma.book.findUnique({ where: { id: bookId } });
     if (!book) {
       throw Object.assign(new Error('Book not found.'), { statusCode: 404, code: 'NOT_FOUND' });
@@ -336,8 +1022,9 @@ ${chapterText.slice(0, 5000)}`;
       throw Object.assign(new Error('This book is still being processed (OCR). Ask again when processing has finished.'), { statusCode: 409, code: 'BOOK_PROCESSING' });
     }
 
-    const passages = await retrievalService.retrievePagePassages(bookId, question);
-    if (passages.length === 0) {
+    // Retrieval runs over THIS book only (access was checked by the controller).
+    const { hasText, chunks } = await retrievalService.retrieve(bookId, question);
+    if (!hasText) {
       throw Object.assign(
         new Error(
           book.isScanned
@@ -347,58 +1034,46 @@ ${chapterText.slice(0, 5000)}`;
         { statusCode: 422, code: book.isScanned ? 'NEEDS_OCR' : 'NO_EXTRACTABLE_TEXT' }
       );
     }
-
-    if (!this.isGeminiConfigured() || !this.genAI) {
-      const answer = this.generateFallbackAnswer(book, question, passages.map((p) => p.text).join('\n\n'));
-      await prisma.aIChat.create({
-        data: {
-          userId,
-          bookId,
-          question,
-          answer
-        }
-      });
-      return answer;
+    if (chunks.length === 0) {
+      // Nothing in the book matches: say so plainly, no AI call, no invented answer.
+      return { answer: null, found: false, sources: [], message: `The answer could not be found in "${book.title}": no passage of the uploaded book matches this question.` };
     }
 
-    const context = passages.map((p) => `[Page ${p.pageNumber}] ${p.text}`).join('\n\n');
-    let answer = '';
+    if (!this.isGeminiConfigured() || !this.genAI) throw aiNotConfiguredError();
+
+    const context = chunks.map((c) => `[Page ${c.pageNumber}${c.chapterTitle ? `, ${c.chapterTitle}` : ''}] ${c.text}`).join('\n\n');
+    let raw = '';
     try {
-      const model = this.genAI.getGenerativeModel({ model: this.modelName });
+      const model = this.genAI.getGenerativeModel({ model: this.modelName }, { timeout: ENV.GEMINI_TIMEOUT_MS, baseUrl: ENV.GEMINI_API_BASE });
       const genRes = await model.generateContent(`You are the reading companion for the book "${book.title}" by ${book.author} in the Elunè app.
-Answer the question using ONLY the book passages below. Cite the page numbers you used, like (p. 12).
-If the passages do not contain the answer, say clearly that the book passages provided do not answer it. Do not invent facts.
-Answer in the language of the question.
+Answer the question using ONLY the book passages below. After each fact, cite the page it comes from exactly like (p. 12), using only page numbers shown in the passages.
+If the passages do not contain the answer, reply with exactly: ${NOT_IN_BOOK}
+Do not invent facts or page numbers. Answer in the language of the question.
 
 Book passages:
 ${context}
 
 Question: ${question}`);
-      answer = genRes.response.text().trim();
+      raw = genRes.response.text().trim();
     } catch (err: any) {
-      // Sanitized: status / name only, never the request, key or full provider payload.
-      const detail = err?.status ? `HTTP ${err.status}` : err?.name || 'request failed';
-      console.warn(`[AI] Gemini Q&A failed (${detail}).`);
-      throw Object.assign(new Error(`The AI provider could not answer (${detail}). Check the API key and model, then try again.`), {
-        statusCode: 502,
-        code: 'AI_PROVIDER_ERROR'
-      });
+      throw aiProviderError(err, 'answer');
     }
-    if (!answer) {
+    if (!raw) {
       throw Object.assign(new Error('The AI provider returned an empty answer.'), { statusCode: 502, code: 'AI_PROVIDER_ERROR' });
     }
+    if (raw.replace(/[.\s]/g, '').toUpperCase() === NOT_IN_BOOK) {
+      return { answer: null, found: false, sources: [], message: `The answer could not be found in "${book.title}": the passages that matched the question do not answer it.` };
+    }
 
-    await prisma.aIChat.create({
-      data: {
-        userId,
-        bookId,
-        question,
-        answer
-      }
-    });
+    const providedPages = Array.from(new Set(chunks.map((c) => c.pageNumber)));
+    const verified = verifyCitations(raw, providedPages);
+    if (verified.removed.length) console.warn(`[AI] Removed ${verified.removed.length} citation(s) to pages that were not in the context.`);
+    const sources = verified.pages.map((page) => ({ page, chapterTitle: chunks.find((c) => c.pageNumber === page)?.chapterTitle || '' }));
 
-    return answer;
+    await prisma.aIChat.create({ data: { userId, bookId, question, answer: verified.answer } });
+    return { answer: verified.answer, found: true, sources };
   }
+
 
   /**
    * Generate Flashcards
@@ -416,13 +1091,13 @@ Question: ${question}`);
       }
     });
 
-    if (!book) throw new Error(`Book ${bookId} not found`);
+    if (!book) throw Object.assign(new Error("Book not found."), { statusCode: 404, code: "NOT_FOUND" });
 
+    if (!this.isGeminiConfigured() || !this.genAI) throw aiNotConfiguredError();
     let flashcards: GeneratedFlashcard[] = [];
-
-    if (this.isGeminiConfigured() && this.genAI) {
+    {
       try {
-        const model = this.genAI.getGenerativeModel({ model: this.modelName });
+        const model = this.genAI.getGenerativeModel({ model: this.modelName }, { timeout: ENV.GEMINI_TIMEOUT_MS, baseUrl: ENV.GEMINI_API_BASE });
         const contextText = book.chapters
           .map((c) => `${c.title}: ${c.contentBlocks.map((b) => b.text).join(' ').slice(0, 1000)}`)
           .join('\n');
@@ -440,12 +1115,9 @@ ${contextText}`;
 
         const genRes = await model.generateContent(prompt);
         flashcards = JSON.parse(this.cleanJsonResponse(genRes.response.text()));
-      } catch (err) {
-        console.warn('Gemini flashcard failed, using fallback:', err);
-        flashcards = this.generateFallbackFlashcards(book);
+      } catch (err: any) {
+        throw aiProviderError(err, 'flashcards');
       }
-    } else {
-      flashcards = this.generateFallbackFlashcards(book);
     }
 
     for (const fc of flashcards) {
@@ -478,13 +1150,13 @@ ${contextText}`;
       }
     });
 
-    if (!book) throw new Error(`Book ${bookId} not found`);
+    if (!book) throw Object.assign(new Error("Book not found."), { statusCode: 404, code: "NOT_FOUND" });
 
+    if (!this.isGeminiConfigured() || !this.genAI) throw aiNotConfiguredError();
     let quizzes: GeneratedQuiz[] = [];
-
-    if (this.isGeminiConfigured() && this.genAI) {
+    {
       try {
-        const model = this.genAI.getGenerativeModel({ model: this.modelName });
+        const model = this.genAI.getGenerativeModel({ model: this.modelName }, { timeout: ENV.GEMINI_TIMEOUT_MS, baseUrl: ENV.GEMINI_API_BASE });
         const contextText = book.chapters
           .map((c) => `${c.title}: ${c.contentBlocks.map((b) => b.text).join(' ').slice(0, 1000)}`)
           .join('\n');
@@ -504,12 +1176,9 @@ ${contextText}`;
 
         const genRes = await model.generateContent(prompt);
         quizzes = JSON.parse(this.cleanJsonResponse(genRes.response.text()));
-      } catch (err) {
-        console.warn('Gemini quiz failed, using fallback:', err);
-        quizzes = this.generateFallbackQuiz(book);
+      } catch (err: any) {
+        throw aiProviderError(err, 'quiz');
       }
-    } else {
-      quizzes = this.generateFallbackQuiz(book);
     }
 
     for (const q of quizzes) {
@@ -541,165 +1210,30 @@ ${contextText}`;
       }
     });
 
-    if (!book) throw new Error(`Book ${bookId} not found`);
+    if (!book) throw Object.assign(new Error("Book not found."), { statusCode: 404, code: "NOT_FOUND" });
 
-    if (this.isGeminiConfigured() && this.genAI) {
-      try {
-        const model = this.genAI.getGenerativeModel({ model: this.modelName });
-        const prompt = `Generate a hierarchical mind map structure for the book "${book.title}" by ${book.author}.
-Return ONLY valid JSON matching this exact structure:
-{
-  "title": "${book.title}",
-  "children": [
-    {
-      "title": "Main Theme 1",
-      "children": [
-        { "title": "Subtheme A", "children": [] },
-        { "title": "Subtheme B", "children": [] }
-      ]
-    },
-    {
-      "title": "Main Theme 2",
-      "children": [
-        { "title": "Subtheme C", "children": [] }
-      ]
+    if (!this.isGeminiConfigured() || !this.genAI) throw aiNotConfiguredError();
+    const chapterTitles = book.chapters.map((c) => c.title).filter(Boolean);
+    if (chapterTitles.length === 0) {
+      throw Object.assign(
+        new Error(book.isScanned ? 'This scanned PDF has no recognized text yet. Run OCR on it first.' : 'No readable text was extracted from this book.'),
+        { statusCode: 422, code: book.isScanned ? 'NEEDS_OCR' : 'NO_EXTRACTABLE_TEXT' }
+      );
     }
-  ]
-}`;
+    try {
+      const model = this.genAI.getGenerativeModel({ model: this.modelName }, { timeout: ENV.GEMINI_TIMEOUT_MS, baseUrl: ENV.GEMINI_API_BASE });
+      const prompt = `Build a hierarchical mind map of the book "${book.title}" by ${book.author} from its section titles below.
+Use only these sections; do not invent themes that are not supported by them.
+Return ONLY valid JSON: {"title": string, "children": [{"title": string, "children": [...]}]}
 
-        const genRes = await model.generateContent(prompt);
-        return JSON.parse(this.cleanJsonResponse(genRes.response.text()));
-      } catch (err) {
-        console.warn('Gemini mind map failed, using fallback:', err);
-      }
+Sections:
+${chapterTitles.map((t, i) => `${i + 1}. ${t}`).join('\n')}`;
+      const genRes = await model.generateContent(prompt);
+      return JSON.parse(this.cleanJsonResponse(genRes.response.text()));
+    } catch (err: any) {
+      throw aiProviderError(err, 'mind map');
     }
-
-    return {
-      title: book.title,
-      children: book.chapters.map((ch) => ({
-        title: ch.title,
-        children: [
-          { title: 'Core Principle', children: [] },
-          { title: 'Actionable Reflection', children: [] }
-        ]
-      }))
-    };
   }
-
-  /**
-   * Non-AI fallback (no Gemini key, or Gemini failed): an EXTRACTIVE summary
-   * built only from this book's own text, so it never describes another book.
-   */
-  private createFallbackBookSummary(book: any): BookSummaryResult {
-    const chapterTexts = ((book.chapters || []) as any[])
-      .map((c) => ({
-        title: c.title as string,
-        text: (c.contentBlocks || []).map((b: any) => b.text).join(' ').replace(/\s+/g, ' ').trim()
-      }))
-      .filter((c) => c.text.length > 0);
-
-    // Sample sentences evenly across the WHOLE book (beginning, middle, end).
-    const allSentences = chapterTexts.flatMap((c) => splitSentences(c.text));
-    const pick = (n: number) => {
-      if (allSentences.length <= n) return allSentences;
-      const step = allSentences.length / n;
-      return Array.from({ length: n }, (_, i) => allSentences[Math.floor(i * step)]);
-    };
-    const overview = pick(4).map((s) => truncateWords(s, 45)).join(' ');
-    const evenChapters = (() => {
-      if (chapterTexts.length <= 5) return chapterTexts;
-      const step = chapterTexts.length / 5;
-      return Array.from({ length: 5 }, (_, i) => chapterTexts[Math.floor(i * step)]);
-    })();
-
-    return {
-      source: 'extractive-fallback',
-      quickOverview: overview,
-      mainIdeas: evenChapters.map((c) => `${c.title}: ${firstSentences(c.text, 1)}`),
-      keyTakeaways: pick(7).slice(4).map((s) => truncateWords(s, 40)),
-      importantConcepts: evenChapters.slice(0, 3).map((c) => ({ title: c.title, explanation: truncateWords(c.text, 40) }))
-    };
-  }
-
-  /** Non-AI fallback answer: quotes the retrieved passages of THIS book only. */
-  private generateFallbackAnswer(book: any, _question: string, context: string): string {
-    const passage = (context || '').replace(/\s+/g, ' ').trim();
-    if (passage.length > 0) {
-      return `AI is not configured, so this is the most relevant passage from "${book.title}" rather than a generated answer:\n\n"${truncateWords(passage, 80)}"`;
-    }
-    return `The answer could not be found in "${book.title}".`;
-  }
-
-  /** Non-AI fallback flashcards built from this book's own chapters (no invented content). */
-  private generateFallbackFlashcards(book: any): GeneratedFlashcard[] {
-    return (book.chapters || [])
-      .map((c: any) => ({
-        title: c.title as string,
-        text: (c.contentBlocks || []).map((b: any) => b.text).join(' ')
-      }))
-      .filter((c: any) => c.text.trim().length > 0)
-      .slice(0, 5)
-      .map((c: any) => ({
-        question: `What does "${c.title}" in "${book.title}" open with?`,
-        answer: firstSentences(c.text, 2)
-      }));
-  }
-
-  /**
-   * Non-AI fallback quiz: "which chapter contains this passage?" using this
-   * book's own chapter titles. Needs at least two chapters with text; otherwise
-   * no quiz is produced rather than inventing questions.
-   */
-  private generateFallbackQuiz(book: any): GeneratedQuiz[] {
-    const chapters = (book.chapters || [])
-      .map((c: any) => ({
-        title: c.title as string,
-        text: (c.contentBlocks || []).map((b: any) => b.text).join(' ')
-      }))
-      .filter((c: any) => c.text.trim().length > 0);
-    const titles: string[] = Array.from(new Set<string>(chapters.map((c: any) => c.title)));
-    if (titles.length < 2) return [];
-    return chapters.slice(0, 4).map((c: any, idx: number) => {
-      const distractors = titles.filter((t) => t !== c.title).slice(0, 3);
-      const options = [...distractors];
-      options.splice(idx % (distractors.length + 1), 0, c.title);
-      return {
-        question: `Which section of "${book.title}" contains this passage: "${truncateWords(firstSentences(c.text, 1), 30)}"?`,
-        options,
-        correctAnswer: c.title,
-        explanation: `The passage is taken from "${c.title}".`
-      };
-    });
-  }
-}
-
-/** Non-AI chapter summary: the chapter's own opening sentences and paragraph leads. */
-function extractiveChapterSummary(paragraphs: string[]): { summary: string; keyPoints: string[]; source: 'extractive-fallback' } {
-  const nonEmpty = paragraphs.filter((p) => (p || '').trim().length > 0);
-  return {
-    source: 'extractive-fallback',
-    summary: firstSentences(nonEmpty.join(' '), 3),
-    keyPoints: nonEmpty.slice(1, 4).map((p) => firstSentences(p, 1))
-  };
-}
-
-function splitSentences(text: string): string[] {
-  const clean = (text || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return [];
-  return (clean.match(/[^.!?]+[.!?]+(\s|$)|[^.!?]+$/g) || [clean]).map((s) => s.trim()).filter((s) => s.length > 15);
-}
-
-/** First `n` sentences of a text (used by the extractive, non-AI fallbacks). */
-function firstSentences(text: string, n: number): string {
-  const clean = (text || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return '';
-  const sentences = clean.match(/[^.!?]+[.!?]+(\s|$)/g) || [clean];
-  return truncateWords(sentences.slice(0, n).join(' ').trim(), 60);
-}
-
-function truncateWords(text: string, maxWords: number): string {
-  const words = (text || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
-  return words.length > maxWords ? `${words.slice(0, maxWords).join(' ')}…` : words.join(' ');
 }
 
 export const aiService = new AIService();

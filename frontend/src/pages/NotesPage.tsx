@@ -9,27 +9,33 @@ import { FileText, Trash2, ArrowUpRight, BookOpen } from 'lucide-react';
 export const NotesPage: React.FC = () => {
   const [notes, setNotes] = useState<Note[]>([]);
   const [loading, setLoading] = useState(true);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const navigate = useNavigate();
 
   useEffect(() => {
     noteService
       .getAllNotes()
       .then((res) => {
-        if (res.success && res.data?.notes) {
-          setNotes(res.data.notes);
-        }
+        if (!res.success || !Array.isArray(res.data?.notes)) throw new Error('Unexpected response from the server.');
+        setNotes(res.data.notes);
       })
-      .catch((err) => console.error('Failed to load notes', err))
+      .catch((err) => setLoadError(err?.message || 'Your notes could not be loaded.'))
       .finally(() => setLoading(false));
   }, []);
 
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    setConfirmDeleteId(null);
+    setDeleteError(null);
     try {
       await noteService.deleteNote(id);
-      setNotes((prev) => prev.filter((n) => n.id !== id));
-    } catch (err) {
+      // Removed from the list only after the server confirmed the delete.
+      setNotes((prev) => prev.filter((x) => x.id !== id));
+    } catch (err: any) {
       console.error('Failed to delete note', err);
+      setDeleteError(err?.message || 'The note could not be deleted. Please try again.');
     }
   };
 
@@ -55,8 +61,16 @@ export const NotesPage: React.FC = () => {
         </p>
       </div>
 
+      {deleteError && (
+        <p role="alert" className="mb-4 text-xs text-red-700">{deleteError}</p>
+      )}
+
       {loading ? (
         <LoadingState message="Retrieving notes..." />
+      ) : loadError ? (
+        <div role="alert" className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">
+          Your notes could not be loaded: {loadError}
+        </div>
       ) : notes.length > 0 ? (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {notes.map((note) => (
@@ -69,10 +83,10 @@ export const NotesPage: React.FC = () => {
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <h3 className="font-serif-literata font-bold text-base text-[#2C2421] group-hover:text-[#8C7355] transition-colors line-clamp-1">
-                      {note.book?.title || 'Book Title'}
+                      {((note as any).bookTitle ?? note.book?.title) || 'Untitled book'}
                     </h3>
                     <p className="text-xs text-[#665A4F]">
-                      {note.chapter?.title ? `Chapter ${note.chapter.chapterNumber}: ${note.chapter.title}` : 'Passage'}
+                      {((note as any).chapterTitle ?? note.chapter?.title) ? `Chapter ${(note as any).chapterNumber ?? note.chapter?.chapterNumber}: ${(note as any).chapterTitle ?? note.chapter?.title}` : `Page ${note.pageNumber}`}
                     </p>
                   </div>
                   <span className="text-[10px] font-mono font-semibold text-[#8C7355] bg-[#FAF7F2] border border-[#E8DFD3] px-2 py-0.5 rounded-lg shrink-0">
@@ -88,9 +102,9 @@ export const NotesPage: React.FC = () => {
                 </div>
 
                 {/* Paragraph anchor preview */}
-                {note.contentBlock?.text && (
+                {((note as any).paragraphPreview || note.contentBlock?.text) && (
                   <p className="text-[11px] text-[#8C7355] line-clamp-2 italic">
-                    Referencing: "{note.contentBlock.text}"
+                    Referencing: "{(note as any).paragraphPreview || note.contentBlock?.text}"
                   </p>
                 )}
               </div>
@@ -101,13 +115,21 @@ export const NotesPage: React.FC = () => {
                 </span>
 
                 <div className="flex items-center gap-2">
-                  <button
-                    onClick={(e) => handleDelete(note.id, e)}
-                    className="p-1 text-stone-400 hover:text-red-600 transition-colors"
-                    title="Delete note"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {confirmDeleteId === note.id ? (
+                    <span role="alertdialog" aria-label="Confirm note deletion" className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                      <span className="text-[11px] text-red-800">Delete this note?</span>
+                      <button onClick={(e) => handleDelete(note.id, e)} className="px-2 py-0.5 rounded-lg bg-red-700 text-white text-[11px] font-semibold">Delete</button>
+                      <button onClick={(e) => { e.stopPropagation(); setConfirmDeleteId(null); }} className="px-2 py-0.5 rounded-lg border border-[#E8DFD3] text-[11px] font-semibold">Cancel</button>
+                    </span>
+                  ) : (
+                    <button
+                      onClick={(e) => { e.stopPropagation(); setConfirmDeleteId(note.id); }}
+                      className="p-1 text-stone-400 hover:text-red-600 transition-colors"
+                      title="Delete note"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <span className="inline-flex items-center gap-1 font-semibold text-[#2C2421] group-hover:text-[#8C7355]">
                     Open Paragraph <ArrowUpRight className="w-3.5 h-3.5" />
                   </span>

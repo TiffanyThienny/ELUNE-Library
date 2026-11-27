@@ -48,6 +48,9 @@ export const UploadBookPage: React.FC = () => {
   // retries of the same file+metadata so the server never creates a second book.
   const attemptRef = useRef<{ fingerprint: string; clientUploadId: string; uncertain: boolean } | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [categoriesState, setCategoriesState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [categoriesError, setCategoriesError] = useState<string | null>(null);
+  const [categoriesReload, setCategoriesReload] = useState(0);
 
   // Form State
   const [title, setTitle] = useState('');
@@ -65,19 +68,32 @@ export const UploadBookPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  // Categories come from the backend. Loading, empty and failed states are shown
+  // explicitly: an empty dropdown must never hide a failed request.
   useEffect(() => {
+    let active = true;
+    setCategoriesState('loading');
+    setCategoriesError(null);
     categoryService
       .getAll()
       .then((res) => {
-        if (res.success && res.data?.categories) {
-          setCategories(res.data.categories);
-          if (res.data.categories.length > 0) {
-            setCategoryId(res.data.categories[0].id);
-          }
-        }
+        if (!active) return;
+        if (!res.success || !Array.isArray(res.data?.categories)) throw new Error('Unexpected response from the server.');
+        const list = res.data.categories;
+        setCategories(list);
+        // Keep a still-valid selection; otherwise default to the first category.
+        setCategoryId((cur) => (cur && list.some((c: Category) => c.id === cur) ? cur : list[0]?.id || ''));
+        setCategoriesState('ready');
       })
-      .catch((e) => console.error('Failed to load categories', e));
-  }, []);
+      .catch((e: any) => {
+        if (!active) return;
+        setCategories([]);
+        setCategoryId('');
+        setCategoriesError(e?.message || 'Categories could not be loaded.');
+        setCategoriesState('error');
+      });
+    return () => { active = false; };
+  }, [categoriesReload]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -397,16 +413,32 @@ export const UploadBookPage: React.FC = () => {
               Category
             </label>
             <select
+              aria-label="Category"
+              data-category-state={categoriesState}
               value={categoryId}
               onChange={(e) => setCategoryId(e.target.value)}
-              className="w-full px-3 py-2.5 rounded-xl border border-[#E8DFD3] bg-[#FAF7F2] text-xs text-[#2C2421] focus:outline-hidden focus:border-[#8C7355]"
+              disabled={categoriesState === 'loading'}
+              className="w-full px-3 py-2.5 rounded-xl border border-[#E8DFD3] bg-[#FAF7F2] text-xs text-[#2C2421] focus:outline-hidden focus:border-[#8C7355] disabled:opacity-60"
             >
+              {categoriesState === 'loading' && <option value="">Loading categories...</option>}
+              {categoriesState !== 'loading' && <option value="">No category</option>}
               {categories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
                 </option>
               ))}
             </select>
+            {categoriesState === 'error' && (
+              <p role="alert" className="mt-1.5 text-[11px] text-red-700">
+                Categories could not be loaded ({categoriesError}).{' '}
+                <button type="button" onClick={() => setCategoriesReload((n) => n + 1)} className="underline font-semibold">Try again</button>
+              </p>
+            )}
+            {categoriesState === 'ready' && categories.length === 0 && (
+              <p className="mt-1.5 text-[11px] text-[#665A4F]">
+                No categories exist yet.{isAdmin ? ' Create them in Admin → Categories.' : ' An administrator has to create them.'}
+              </p>
+            )}
           </div>
 
           <div>

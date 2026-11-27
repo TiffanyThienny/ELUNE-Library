@@ -6,8 +6,11 @@ import { Send, BookOpen, User, MessageSquare } from 'lucide-react';
 
 interface ChatMessage {
   id: string;
-  sender: 'user' | 'ai' | 'error';
+  /** 'notice' = the book does not answer the question (not an AI answer). */
+  sender: 'user' | 'ai' | 'error' | 'notice';
   text: string;
+  /** Verified page references (only pages that were in the retrieved context). */
+  sources?: { page: number; chapterTitle?: string }[];
 }
 
 export const AIChat: React.FC = () => {
@@ -35,12 +38,16 @@ export const AIChat: React.FC = () => {
 
     try {
       const res = await aiService.askQuestion(book.id, questionText);
-      const answer = res.success ? answerFromResponse(res.data) : null;
+      const data: any = res.data;
+      const answer = res.success ? answerFromResponse(data) : null;
+      const id = (Date.now() + 1).toString();
       setMessages((prev) => [
         ...prev,
-        answer
-          ? { id: (Date.now() + 1).toString(), sender: 'ai', text: answer }
-          : { id: (Date.now() + 1).toString(), sender: 'error', text: 'The server returned an empty answer.' },
+        data?.found === false
+          ? { id, sender: 'notice', text: data.message || 'The answer could not be found in this book.' }
+          : answer
+            ? { id, sender: 'ai', text: answer, sources: Array.isArray(data?.sources) ? data.sources : [] }
+            : { id, sender: 'error', text: 'The server returned an empty answer.' },
       ]);
     } catch (err: any) {
       // Configuration / processing / provider errors are shown as errors, never as an AI answer.
@@ -91,17 +98,24 @@ export const AIChat: React.FC = () => {
               )}
 
               <div
-                role={msg.sender === 'error' ? 'alert' : undefined}
+                role={msg.sender === 'error' ? 'alert' : msg.sender === 'notice' ? 'status' : undefined}
                 data-chat-role={msg.sender}
                 className={`max-w-[82%] p-2.5 rounded-2xl text-xs leading-relaxed whitespace-pre-line ${
                   msg.sender === 'user'
                     ? 'bg-[#2C2421] text-white rounded-tr-xs'
                     : msg.sender === 'error'
                       ? 'bg-amber-50 border border-amber-200 text-amber-900 rounded-tl-xs'
+                      : msg.sender === 'notice'
+                        ? 'bg-white border border-dashed border-[#D9C8B4] text-[#665A4F] italic rounded-tl-xs'
                       : 'bg-[#FAF7F2] border border-[#E8DFD3] text-[#2C2421] rounded-tl-xs'
                 }`}
               >
                 {msg.text}
+                {msg.sources && msg.sources.length > 0 && (
+                  <p data-chat-sources className="mt-2 pt-1.5 border-t border-[#E8DFD3] text-[10px] text-[#8C7355] not-italic">
+                    Sources: {msg.sources.map((s) => `p. ${s.page}`).join(', ')}
+                  </p>
+                )}
               </div>
 
               {msg.sender === 'user' && (

@@ -47,6 +47,32 @@ export function classifyAccessProbe(status: number | null): AccessProbeResult {
   return 'unreachable';
 }
 
+/** Access verdict of the browser-only demo store for one book ('unknown' = not a demo book). */
+export type DemoBookAccess = 'allowed' | 'denied' | 'unknown';
+
+/**
+ * Decide who is authoritative for a cached PDF before a server is asked.
+ *
+ * In browser-only demo mode (no VITE_API_URL) a book created by the demo store,
+ * e.g. "uploaded-<timestamp>", exists ONLY in this browser. Any server reachable
+ * at API_BASE_URL (typically an unrelated dev backend on http://localhost:5000)
+ * has never seen it and answers 404, which used to be read as "access revoked"
+ * and purged the reader's only copy of the PDF. The demo store is therefore the
+ * authority for its own books.
+ *
+ * With a real backend (demoMode = false) the server is always asked, so a
+ * revoked or deleted book still purges the cached copy.
+ */
+export function resolveAccessAuthority(opts: {
+  demoMode: boolean;
+  demoAccess: DemoBookAccess;
+  serverReachable: boolean;
+}): AccessProbeResult | 'ask-server' {
+  if (opts.demoMode && opts.demoAccess !== 'unknown') return opts.demoAccess;
+  if (!opts.serverReachable) return 'unreachable';
+  return 'ask-server';
+}
+
 export type CachedPdfDecision = 'use' | 'purge';
 
 export const decideCachedPdfUse = (probe: AccessProbeResult): CachedPdfDecision =>

@@ -3,7 +3,8 @@
  * Run from backend/ (reuses its installed tsx; no new dependency):
  *   npx tsx ../frontend/tests/unit-tests.ts
  */
-import { pdfCacheKey, isCacheRecordUsable, classifyAccessProbe, decideCachedPdfUse } from '../src/utils/pdfCachePolicy';
+import { pdfCacheKey, isCacheRecordUsable, classifyAccessProbe, decideCachedPdfUse, resolveAccessAuthority } from '../src/utils/pdfCachePolicy';
+import { getDemoBookAccess, handleFallbackRequest } from '../src/services/mockFallback';
 import {
   computeUploadTimeoutMs,
   uploadFingerprint,
@@ -143,6 +144,56 @@ async function main() {
     assert(computePageProgress(9999, 633) === 100, 'over-range clamps to 100');
     assert(computePageProgress(0, 633) === 0, 'page 0 clamps to page 1 -> 0');
     assert(computePageProgress(5, 0) === 0 && computePageProgress(NaN, 10) === 0, 'invalid inputs -> 0');
+  });
+
+  // ---- Access-denied regression (demo book probed against an unrelated server) ----
+  await t('access: demo-store book is decided by the demo store, never by a stray localhost server', () => {
+    // Production scenario: Vercel (https) page, demo mode, book "uploaded-<ts>" owned by the user.
+    assert(resolveAccessAuthority({ demoMode: true, demoAccess: 'allowed', serverReachable: false }) === 'allowed', 'https demo');
+    // Even when some server IS reachable (local dev), it is not asked about a demo-store book.
+    assert(resolveAccessAuthority({ demoMode: true, demoAccess: 'allowed', serverReachable: true }) === 'allowed', 'http demo');
+    assert(decideCachedPdfUse('allowed') === 'use', 'cached copy kept');
+  });
+  await t('access: demo store denial still purges; real-backend mode always asks the server', () => {
+    assert(resolveAccessAuthority({ demoMode: true, demoAccess: 'denied', serverReachable: true }) === 'denied', 'demo denial');
+    assert(resolveAccessAuthority({ demoMode: false, demoAccess: 'allowed', serverReachable: true }) === 'ask-server', 'real mode ignores demo verdict');
+    assert(resolveAccessAuthority({ demoMode: false, demoAccess: 'unknown', serverReachable: true }) === 'ask-server', 'real mode asks server');
+    // A non-demo book on an https page with a localhost API: nobody can answer -> offline semantics.
+    assert(resolveAccessAuthority({ demoMode: true, demoAccess: 'unknown', serverReachable: false }) === 'unreachable', 'no authority');
+  });
+
+  // ---- Demo store honesty (no fabricated AI, real per-user progress) ----
+  const mem: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in mem ? mem[k] : null),
+    setItem: (k: string, v: string) => { mem[k] = String(v); },
+    removeItem: (k: string) => { delete mem[k]; },
+  };
+  const owner = { id: 'usr_owner', email: 'owner@demo.local', role: 'USER' };
+  const other = { id: 'usr_other', email: 'other@demo.local', role: 'USER' };
+  mem.elune_user_uploads = JSON.stringify([{ id: 'uploaded-1', title: 'T', author: 'A', visibility: 'PRIVATE', status: 'APPROVED', uploadedBy: owner.id, uploader: { id: owner.id, email: owner.email }, chapters: [] }]);
+  await t('demo: owner may open own private demo book; unknown id is "unknown"', () => {
+    mem.elune_user = JSON.stringify(owner);
+    assert(getDemoBookAccess('uploaded-1') === 'allowed', 'owner');
+    assert(getDemoBookAccess('uploaded-999') === 'unknown', 'unknown');
+  });
+  await t('demo: AI endpoints refuse with AI_BACKEND_NOT_CONFIGURED instead of inventing content', () => {
+    for (const ep of ['/api/ai/summarize/book/uploaded-1', '/api/ai/ask/uploaded-1', '/api/ai/flashcards/uploaded-1', '/api/ai/mindmap/uploaded-1']) {
+      let code = '';
+      try { handleFallbackRequest(ep, { method: 'POST', body: JSON.stringify({ question: 'q' }) }); } catch (e: any) { code = e.code; }
+      assert(code === 'AI_BACKEND_NOT_CONFIGURED', `${ep} -> ${code || 'returned content'}`);
+    }
+  });
+  await t('demo: progress starts at 0%, persists per user+book, never a hard-coded value', () => {
+    mem.elune_user = JSON.stringify(owner);
+    const fresh: any = handleFallbackRequest('/api/reader/uploaded-1', { method: 'GET' });
+    assert(fresh.data.readingProgress.progressPercentage === 0 && fresh.data.readingProgress.currentPage === 1, 'fresh book');
+    handleFallbackRequest('/api/reader/uploaded-1/progress', { method: 'POST', body: JSON.stringify({ pageNumber: 317, progressPercentage: 50 }) });
+    const back: any = handleFallbackRequest('/api/reader/uploaded-1', { method: 'GET' });
+    assert(back.data.readingProgress.currentPage === 317 && back.data.readingProgress.progressPercentage === 50, 'restored');
+    mem.elune_user = JSON.stringify({ ...other, role: 'ADMIN' }); // admin can open it, but has its own progress
+    const adminView: any = handleFallbackRequest('/api/reader/uploaded-1', { method: 'GET' });
+    assert(adminView.data.readingProgress.currentPage === 1, 'progress is per user');
   });
 
   const failed = results.filter((r) => !r.ok).length;

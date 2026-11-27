@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { Book, Chapter, ContentBlock, AudioSegment, Bookmark, Note } from '../types';
-import { readerService, bookmarkService, noteService, audioService, IS_DEMO_MOCK_MODE } from '../services/api';
+import { readerService, bookmarkService, noteService, audioService, aiService, IS_DEMO_MOCK_MODE } from '../services/api';
+import { summaryTextFromResponse } from '../utils/aiResponse';
 import { computePageProgress } from '../utils/readingProgress';
 
 interface ReaderContextType {
@@ -46,6 +47,8 @@ interface ReaderContextType {
   pageRequest: { page: number; nonce: number } | null;
   /** Add a note to a PDF page (anchored to the nearest text block on or before that page). */
   addPageNote: (page: number, content: string) => Promise<void>;
+  /** Change the text of one of the user's notes (persisted before local state changes). */
+  editNote: (noteId: string, content: string) => Promise<void>;
   canAddNotes: boolean;
   isPageBookmarked: (page: number) => boolean;
   togglePageBookmark: (page: number) => Promise<void>;
@@ -83,7 +86,10 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [audioDuration, setAudioDuration] = useState<number>(0);
   const [audioCurrentTime, setAudioCurrentTime] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(() => {
+    const saved = Number(typeof localStorage !== 'undefined' ? localStorage.getItem('elune_playback_speed') : null);
+    return saved >= 0.5 && saved <= 4 ? saved : 1;
+  });
   const [audioSegments, setAudioSegments] = useState<AudioSegment[]>([]);
   const [activeAudioSegment, setActiveAudioSegment] = useState<AudioSegment | null>(null);
 
@@ -131,6 +137,18 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setIsPlaying(false);
     // Never let a previous book's summary linger (audio reads the summary).
     setSummaryText(null);
+    // The book's saved summary is available right away (Summary tab and narration), without regenerating it.
+    const bookId = book?.id;
+    if (!bookId || IS_DEMO_MOCK_MODE) return;
+    let stale = false;
+    aiService.getBookSummary(bookId).then(
+      (res) => {
+        const text = res?.data?.summary ? summaryTextFromResponse(res.data.summary) : null;
+        if (!stale && text) setSummaryText((current) => current ?? text);
+      },
+      () => { /* no saved summary or backend unavailable: the Summary panel reports it */ }
+    );
+    return () => { stale = true; };
   }, [book?.id]);
 
   // Sync Audio Time -> Content Block (Paragraph) & Page
@@ -204,8 +222,15 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => flushPendingSave();
   }, [book?.id, flushPendingSave]);
 
+  // Every loadBook call gets a sequence number. Results of a superseded call (the
+  // user already opened another book) are dropped, so a slow response for book A
+  // can never overwrite book B's title, PDF, notes, bookmarks or progress.
+  const loadSeqRef = useRef(0);
+
   // Load Book reader data
   const loadBook = async (bookId: string) => {
+    const seq = ++loadSeqRef.current;
+    const stale = () => seq !== loadSeqRef.current;
     // Save the previous book's final position, then reset per-book page state so
     // nothing from the previous book is reused (or saved under the new book).
     flushPendingSave();
@@ -224,6 +249,7 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       try {
         const res = await readerService.getReaderData(bookId);
+        if (stale()) return;
         if (res.success && res.data) {
           loadedBook = res.data.book || res.data;
           loadedChapters = loadedBook.chapters || res.data.chapters || [];
@@ -232,6 +258,7 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           progress = res.data.readingProgress;
         }
       } catch (apiErr: any) {
+        if (stale()) return;
         // An authoritative server answer (401/403/404) must never be bypassed by local
         // data, and in real-backend mode the local lists are demo data only.
         const status = apiErr?.status;
@@ -247,7 +274,8 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           const userUploads = JSON.parse(localStorage.getItem('elune_user_uploads') || '[]');
           const myLib = JSON.parse(localStorage.getItem('elune_my_library') || '[]');
           const allLocal = [...userUploads, ...myLib];
-          const found = allLocal.find((b: any) => b.id === bookId || b.id?.replace(/\D/g, '') === bookId?.replace(/\D/g, ''));
+          // Exact id only: matching on digits could open a different book.
+          const found = allLocal.find((b: any) => b.id === bookId);
           if (found) {
             loadedBook = found;
             loadedChapters = found.chapters || [];
@@ -327,17 +355,20 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         await loadChapterAudio(bookId, targetChapter.id);
       }
     } catch (err: any) {
+      if (stale()) return;
       console.error('Failed to load reader:', err);
       setError(err.message || 'Failed to load reader data');
     } finally {
-      setLoading(false);
+      if (!stale()) setLoading(false);
     }
   };
 
   // Load Audio & segments for a chapter
   const loadChapterAudio = async (bookId: string, chapterId: string) => {
+    const seq = loadSeqRef.current;
     try {
       const audioRes = await audioService.getAudioForChapter(bookId, chapterId);
+      if (seq !== loadSeqRef.current) return; // another book was opened meanwhile
       if (audioRes.success && audioRes.data?.audioTrack) {
         const track = audioRes.data.audioTrack;
         const segments = audioRes.data.segments || [];
@@ -362,6 +393,7 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       // Audio might not exist for this chapter yet
       setAudioUrl(null);
       setAudioSegments([]);
@@ -486,6 +518,7 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const setSpeed = (speed: number) => {
     setPlaybackSpeed(speed);
+    try { localStorage.setItem('elune_playback_speed', String(speed)); } catch { /* storage unavailable */ }
     if (audioElementRef.current) {
       audioElementRef.current.playbackRate = speed;
     }
@@ -523,6 +556,7 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const addPageNote = async (page: number, content: string) => {
     if (!book) throw new Error('No book is open.');
+    if (!content.trim()) throw new Error('A note cannot be empty.');
     const anchor = anchorForPage(page);
     if (!anchor) {
       throw new Error('Notes need recognized text in this book. Run text recognition (OCR) from the Summary tab first.');
@@ -618,6 +652,14 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   };
 
+  const editNote = async (noteId: string, content: string) => {
+    if (!content.trim()) throw new Error('A note cannot be empty.');
+    const res = await noteService.updateNote(noteId, content);
+    const updated = (res.data as any)?.note ?? res.data;
+    if (!res.success || !updated?.id) throw new Error('The note was not saved.');
+    setNotes((prev) => prev.map((n) => (n.id === noteId ? { ...n, ...updated } : n)));
+  };
+
   const deleteNote = async (noteId: string) => {
     await noteService.deleteNote(noteId);
     setNotes((prev) => prev.filter((n) => n.id !== noteId));
@@ -663,6 +705,7 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         requestPdfPage,
         pageRequest,
         addPageNote,
+        editNote,
         canAddNotes,
         isPageBookmarked,
         togglePageBookmark,

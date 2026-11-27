@@ -507,3 +507,343 @@ npx oxlint                                     # 0 errors, 85 warnings
   (shared DB), so not updated without being able to verify it.
 - OCR for scanned PDFs needs approval (options in `TEST_PLAN.md`).
 - A real AI summary needs a valid `GEMINI_API_KEY` in `backend/.env` (user action).
+
+---
+
+# Session 9: Production "Access denied", AI honesty, notes UI (ELUNE-Library-main, BROWSER VERIFIED)
+
+Worked only in `C:\1.PROJECT\ELUNE-Library-main`. The PAPER project, its backend (port 5000) and
+its database `elune` were not modified.
+
+## F-34 · "Access denied — You no longer have access to this book" (production)
+- The live build has `API_BASE_URL="http://localhost:5000"` and `MOCK_FALLBACK_ENABLED=true`:
+  Vercel has no `VITE_API_URL`, so the site runs in browser-only demo mode; `uploaded-<ts>` ids
+  exist only in the visitor's browser.
+- `PdfVisualReader.probeBookAccess` used a raw `fetch` to `http://localhost:5000/.../processing-status`.
+  On a machine where Chrome allows local-network access and any server listens on 5000 (here: the
+  PAPER backend), that server answers 404 -> classified "denied" -> the cached PDF was deleted.
+- Reproduced on https://elune-gis.vercel.app (`tests/browser-demo-access-check.mjs`: HTTP 404,
+  "Access denied", cache purged). Fixed build: 9/9, no localhost request, PDF kept.
+- **Fix:** `resolveAccessAuthority` (pdfCachePolicy.ts): in demo mode the demo store decides for its
+  own books; an https page never calls an http://localhost API. Real-backend mode is unchanged
+  (401/403/404 still purge).
+- The purge already removed the affected user's local copy: it must be re-selected once in the reader.
+
+## F-35 · No fabricated AI output
+- Demo store: summary / Q&A / flashcards / mind map returned canned or invented text; now 503
+  `AI_BACKEND_NOT_CONFIGURED`. Demo progress was a hard-coded 20%; now stored per user+book.
+- Backend: without `GEMINI_API_KEY` Q&A returned a passage as the answer (and saved it as history),
+  the summary substituted an extractive one, the mind map invented nodes. Now 503 `AI_NOT_CONFIGURED`
+  (names the variable) or 502 `AI_PROVIDER_ERROR` (sanitized); nothing is cached on failure; only
+  `source: 'ai'` summaries are served from cache.
+
+## F-36 · Notes could not be created in the PDF reader
+- `addPageNote` existed but no UI used it. NotePanel now has add (page-level, empty and double-submit
+  guarded, success/error messages), edit, delete, and "Jump" (PdfVisualReader honours `pageRequest`).
+
+## F-37 · Smaller fixes
+- Bookmarks / Notes pages showed the placeholder "Book Title" (API returns flat `bookTitle`).
+- Per-book note/bookmark lists now check book access (they embed paragraph text).
+- Demo reader matched books by digits only (`replace(/\D/g, '')`); exact id now.
+- Bookmark button errors are shown instead of being unhandled rejections.
+- Baseline migration `20261004140558_init` was stale (old schema); regenerated from schema.prisma and
+  verified with `migrate deploy` on an empty DB (zero drift).
+- Startup log printed a hard-coded database name; now the real target (no credentials).
+
+## Verification (local, isolated DB `elune_library_main`, backend :5050, frontend :5173)
+```
+backend build / frontend build / prisma validate      PASS
+isolated-security-tests.ts                            107/107
+frontend unit-tests.ts                                32/32
+run-tests.ts (DB integration, isolated DB)            17/17 suites
+browser-e2e-local.mjs                                 60/60
+browser-e2e-local.mjs PHASE=verify (after restart)    6/6
+browser-demo-access-check.mjs (fixed build, https)    9/9
+```
+
+## Known follow-ups
+- Production has no backend. Needs: hosted backend + PostgreSQL + persistent file storage,
+  `VITE_API_URL` on Vercel, `GEMINI_API_KEY`.
+- OCR uses the Windows OCR engine; it cannot run on a Linux host.
+- Notes/bookmarks require a content block (NOT NULL schema): none on a scanned PDF before OCR.
+- Upload trusts client `extractedChapters` when server extraction finds no text.
+- The reader does not poll while a book is PROCESSING (refresh needed after OCR).
+
+---
+
+# Session 10: The three browser failures from the 57/60 run (BROWSER VERIFIED)
+
+## My Library title / My Library cover: test timing, plus real robustness gaps
+- Cold-backend timeline of the first render: `loading@776ms -> listed@982ms`. The original
+  check read the page immediately after the redirect, i.e. during the correct loading state;
+  it could not be reproduced warm (title rendered 2 ms after the redirect). The wait in
+  browser-e2e-local.mjs is therefore justified; it now logs this timeline as evidence.
+- Real gaps fixed: errors were swallowed (a failed or 401 request showed "You haven't uploaded
+  any books"); `Promise.all` dropped both lists if one failed; a failed cover image stayed broken;
+  `GET /api/library` ran one sequential upsert per upload on every call.
+- Fix: `Promise.allSettled`, error banner with "Try again" / "Sign in", `CoverImage` component
+  (title placeholder on missing or failed cover, never an unsigned retry) in My Library,
+  BookCard and the detail page, `createMany({ skipDuplicates })` in library.controller.ts.
+
+## Switching books: two real bugs
+1. OCR resume used the last page WITH TEXT, so a trailing blank page never counted as done:
+   every re-run re-OCR'd it, set the book back to PROCESSING (reader stuck on "Preparing your
+   book...") and added an empty "Pages 3–3" chapter (DB rows confirmed). Fix:
+   `lastProcessedPage` from the batch ranges; a finished book is a 200 no-op. The reader now
+   polls processing status and reloads when processing ends.
+2. `loadBook` had no guard against late responses. Reproduced with a 3 s delayed reader
+   response for book A after opening B: URL /read/B showed A (title, 400 pages) and A's
+   progress was overwritten (317 -> 1). Fix: load sequence number in ReaderContext (also for
+   audio segments). After: B stays B, A keeps 317.
+
+## Verification
+```
+browser-switch-library-check.mjs (new)   before guard: 25/28 (race reproduced), after: 28/28
+browser-e2e-local.mjs                     60/60
+browser-demo-access-check.mjs             9/9
+isolated-security-tests.ts                108/108   unit-tests.ts 32/32   run-tests.ts 17/17
+backend + frontend builds                 PASS
+```
+Leftover test data: empty "Pages 3–3" chapters on earlier test books in elune_library_main
+(created by the bug; not deleted).
+
+---
+
+# Session 11: OCR, Gemini diagnostics, Q&A retrieval, generated audio, categories (BROWSER VERIFIED)
+
+Approved by the user: Tesseract 5 install (winget, per-user) + `ind` traineddata; new table
+`book_pages` (additive migration 20261119140000_add_book_pages, applied to elune_library_main only);
+Gemini TTS for generated audio.
+
+## OCR (page level)
+- Engine: Tesseract 5.4 `ind+eng` (Windows OCR on this PC: en-US/en-GB only). Pages rendered with
+  Windows.Data.Pdf (scripts/render-pages-windows.ps1). PaddleOCR not used (second runtime, ~1 GB).
+- `book_pages`: one row per page (PENDING/DONE/EMPTY/FAILED, source TEXT_LAYER/OCR, attempts, error,
+  engine, language, fileHash). Text stays in content_blocks with its page number.
+- Only pages without a text layer are OCR'd (mixed PDFs now work; before, OCR refused any PDF with a
+  text layer). Atomic claim per page -> no duplicate text. Failed pages retried up to OCR_MAX_ATTEMPTS.
+  Restart releases a book stuck in PROCESSING; the next start resumes the remaining pages.
+- Optional page range; the UI (new OcrPanel in the Summary tab; before, NO OCR button existed although
+  messages referred to one) asks for confirmation above 50 pages.
+- Reader no longer blocks while OCR runs (banner + polling).
+- Verified on real output: Indonesian/English pages exact; blank page EMPTY; text-layer page untouched;
+  broken language -> FAILED attempts 1 -> retry DONE attempts 2; kill at 10/12 pages -> resume 2 -> 12
+  pages, one block each.
+
+## Gemini
+- One classifier: AI_NOT_CONFIGURED / INVALID_KEY / PERMISSION_DENIED / MODEL_UNAVAILABLE /
+  QUOTA_EXCEEDED / RATE_LIMITED (per-minute vs per-day from QuotaFailure details) / TIMEOUT /
+  NETWORK_ERROR / SERVICE_UNAVAILABLE. Keys redacted. Timeout GEMINI_TIMEOUT_MS on every call (none before).
+- Diagnostics: `npm run ai:check [-- --generate]`, `GET /api/admin/ai/diagnostics` (admin). Real request
+  with a fake key -> HTTP 400 -> AI_INVALID_KEY.
+- Test seam GEMINI_API_BASE (non-production, localhost only) + tests/gemini-standin.mjs (NOT Gemini).
+
+## Q&A retrieval
+- Page chunks (1200 chars, overlap 200) with page + chapter, BM25, id+en stopwords. No match -> "could
+  not be found in the book" without an AI call (before: opening pages were sent). Citations verified
+  against the supplied pages; invented ones removed; `sources` returned. Unused retrieval functions that
+  fell back to title/description removed.
+
+## Audio
+- Placeholder TTS provider (fake URL saved as audio) removed. Gemini TTS narration of the AI summary,
+  WAV cached per (model, voice, text) hash, served only via access-checked endpoint. Player: generate,
+  play, pause, resume, stop; browser voice kept as labelled fallback with id/en voice selection.
+
+## Categories
+- Delete in use -> 409 unless `reassignTo` (books moved in one transaction); duplicate -> 409; slug
+  follows renames; upload validates categoryId. Admin UI: edit + delete with reassignment.
+
+## Other
+- `?page=N` links (Bookmarks/Notes pages) opened at the saved position instead of N; fixed.
+- Failed summary regeneration kept the old summary on screen; Notes/Bookmarks page delete errors shown.
+- Vite build warns when VITE_API_URL is missing / localhost / not https.
+
+## Verification
+```
+isolated 119/119  unit 32/32  integration 17/17  builds PASS
+ocr-live-check.mjs (setup/small/rest/fail/retry/interrupt/resume)   all PASS
+browser-e2e-local 60/60  switch/library 28/28  demo access 9/9
+browser-ai-standin-check 30/30 (LOCAL STAND-IN, NOT GEMINI)
+browser-categories-consistency-check 20/20   browser-ocr-ui-check 9/9
+```
+Real Gemini (summary, Q&A, TTS): BLOCKED — GEMINI_API_KEY is empty.
+
+---
+
+# Session 12 — Categories, whole-book summary, AI timeouts, scanned-book notes/bookmarks (2026-11-19)
+
+## Root causes found
+- Category dropdown empty: the isolated DB `elune_library_main` never had categories; only 3 leftovers of the category browser test ("QA Tujuan …"). The upload page also swallowed load errors (console only).
+- AI Summary / Q&A failed in the browser: the API client aborts every request after 6 s unless a timeout is passed; AI calls passed none. Real Gemini calls take longer, so the UI showed "The server took too long to respond" while the backend kept working. (The stand-in answers instantly, so earlier browser tests did not see it.)
+- Full-book summary read ~13% of a 633-page book: chunks of 12,000 chars, capped at 12 and sampled evenly. Chapter summaries used only the first 5,000 chars.
+- Notes/bookmarks on the scanned book: impossible before OCR (they must point at a content block); OCR of "Hai" (started by its owner in the OCR panel, 08:29–09:03 UTC) created one block per page.
+- Long OCR jobs exhausted the 300-requests/15-min API limit through status polling (panel 2.5 s + reader 3 s), after ~7 minutes.
+- Notes could be deleted without confirmation; Notes/Bookmarks pages hid load errors; uncategorized books were shown under a non-existent "General" category.
+
+## Data changes (approved)
+- Created 6 categories (Philosophy, Psychology, Self Development, Technology, Literature, History), upsert by slug.
+- Removed the 3 "QA Tujuan" test categories; their 4 test-account books moved to no category.
+
+## Code
+- backend/src/services/ai.service.ts: `chunkPagesForSummary` (every page, 60k-char parts, `[p. N]` markers, page ranges); map-reduce with hierarchical merge (>20 parts); part summaries stored as `summaries` rows `summaryType='book-part'` (keyed by sha256 of model+text) and reused; `generateText` retries per-minute rate limits / 5xx up to 3 times using Google's retryDelay (cap 65 s); `requestBookSummary` background job per book (waits 20 s, else 202 + progress; later requests join; errors delivered to the next request); `coverage` in the result; chapter summary uses the whole chapter (map-reduce when > one part).
+- backend/src/controllers/ai.controller.ts: 202 `{state:'running', progress}`.
+- backend/src/middleware/rateLimiter.middleware.ts + app.ts: GET `/books/:id/ocr` and `/books/:id/processing-status` skip the general limiter; own limit 120/min.
+- book/reader/user controllers: "General" → "Uncategorized".
+- frontend api.ts: AI timeouts (summary 60 s per poll, chapter 180 s, Q&A/flashcards/quiz/mind map 120 s); `summarizeBookComplete` polls the job.
+- SummaryPanel: progress ("Summarizing part 7 of 19"), coverage line; new ChapterSummaryPanel (labels OCR page ranges as sections).
+- UploadBookPage: loading / empty / error (+ Try again) states, "No category" option.
+- NotePanel + NotesPage: inline delete confirmation; Notes/Bookmarks pages show load errors.
+- Tests: isolated +5 (633-page coverage, hierarchical, reuse, retry, 202 job); new browser-scanned-book-check.mjs; stand-in understands page-range labels and merge prompts, counts rejected calls; categories test confirms deletion and cleans up its categories/book.
+
+## Evidence
+- OCR sample (test account, copy of "Hai", pages 1–15): 83 s (5.5 s/page; owner's full run ≈3.2 s/page), 14 text + 1 blank, 618 pending untouched, 16,290 chars; text identical to the owner's run for all 14 pages. Page 300 compared to the rendered scan: word-for-word except header ornament read as "&", printed page number (289) included, two line-break hyphens kept.
+- Retrieval on the real OCR text: Dante/Troubador → pp. 385–404 (+ TOC p. 10); Joan of Arc → pp. 401–402; Osiris/Mithras → pp. 122–126; 0.5–1 s per question.
+
+## Verification (final code)
+```
+backend isolated 124/124   integration 17 suites (28/28)   frontend unit 32/32   both builds OK
+browser-e2e-local 60/60    switch/library 28/28    categories/consistency 22/22
+browser-ocr-ui-check 9/9   browser-scanned-book-check 24/24 (real Tesseract, pages 1-15 of a 633-page scan)
+browser-ai-standin-check 29/29 (LOCAL STAND-IN, NOT GEMINI)
+browser-demo-access-check 9/9 (demo build over HTTPS on 127.0.0.1:8443)
+```
+Real Gemini (summary, chapter summary, Q&A, TTS): BLOCKED — GEMINI_API_KEY is empty.
+
+## Session 13 — Generic / hallucinated book summary (2026-11-20)
+
+### Root causes (verified)
+1. **The reported text is not produced by this codebase.** The text "mme explores foundational principles…" / "Small consistent reading habits yield profound intellectual compounding" is hardcoded in `C:\1.PROJECT\PAPER\frontend\src\services\mockFallback.ts`. That mock builds a "summary" from title and author when there is no backend. The live bundle at https://elune-gis.vercel.app (`assets/index-r0RzjPMZ.js`) contains this string, so the live site is a stale build of that code. This folder's demo mode returns 503 AI_BACKEND_NOT_CONFIGURED for every AI endpoint, and the local DB has no "knk" book and no summary containing that text. Fix for the live site: deploy this folder (needs approval).
+2. **Real Gemini could not answer:** `GEMINI_MODEL=gemini-2.5-flash` (backend/.env) returns 404 "no longer available to new users" for the new `AQ.` key; Google suggests `gemini-3.8-flash`. The free tier allows 20 requests/day per model.
+3. **Gaps in this code:** nothing checked the summary against the book; page citations were not requested; there was no direct PDF input (a scanned book without OCR got 422).
+
+### Changes
+- `backend/src/services/summary-grounding.ts` (new): the grounding gate.
+  - Every `(p. N)` must be a real page with text; invalid pages are removed.
+  - Cited statements must share distinctive book words (words on 1–10% of pages) with the cited page ±1.
+  - At least 70% of content words must occur in the book; title and author words are ignored.
+  - At least 3 cited pages are required.
+- `backend/src/services/ai.service.ts`:
+  - Input `auto` (default) = original PDF via the Gemini Files API, which is 1 request and reads scanned pages too. It is deleted from Gemini right after use.
+  - Fallback: the stored OCR/extracted text (map-reduce, ~1 request per 60k characters). There is no fallback on key, quota, rate or model errors.
+  - Gate with one retry; then 502 AI_UNGROUNDED_SUMMARY and nothing saved.
+  - Prompts forbid metadata-only and generic statements, require citations, and use PDF page positions.
+  - Retries apply to upload and PDF calls as well. The part-cache key is now v2. Output from a test endpoint (GEMINI_API_BASE) is never cached.
+  - Forced-input runs are diagnostics and are not saved.
+- `backend/src/config/env.ts`: `SUMMARY_INPUT=auto|text|pdf`.
+- `backend/src/services/gemini.util.ts`: redacts `AQ.` keys; a 404 names Google's suggested replacement model.
+- `frontend/src/components/SummaryPanel.tsx`: shows what Gemini read and the grounding result; explicit titles for PDF_UNREADABLE / AI_UNGROUNDED_SUMMARY.
+- Tests:
+  - isolated: +2 (generic summary rejected and not saved; wrong-page and invalid-page checks); the stub now follows prompts.
+  - stand-in: Files API emulation; it answers `{"readable": false}` to PDFs.
+  - run-tests: scanned-without-text expectation updated.
+
+### Data
+19 `book-part` rows containing stand-in text were created on "Hai" by a local pipeline test and deleted right after. Hai then had 0 summary rows, as before. No other data was changed.
+
+### Evidence (real Gemini, gemini-3.7-flash, PDF input, Hai, not saved)
+- One upload of 31,756,262 bytes / 633 pages, 155 s.
+- The summary names the real book (*The Secret History of the World*, Jonathan Black = Mark Booth); the DB metadata says "Hai" by "dnbs". "nama pena dari Mark Booth" appears only on PDF p. 632, which is cited.
+- Gate: 89 cited pages (pp. 7–632), 20/21 cited statements supported, word ratio 0.99.
+- Spot-checked on the cited pages:
+  - 3500 (p. 212)
+  - Lentera Osiris (pp. 112, 128)
+  - apes (p. 120)
+  - Ahriman (pp. 598–600)
+  - Sufism (pp. 343–344)
+  - Rabelais (p. 404)
+
+### Results
+- isolated 126/126
+- grounding calibration on Hai text 6/6
+- browser AI stand-in 31/31 (NOT Gemini)
+- integration: all pass except 3 real-AI tests, which fail with 503 AI_MODEL_UNAVAILABLE because of GEMINI_MODEL=gemini-2.5-flash
+- both typechecks and the frontend build OK
+
+## Session 14 — Production architecture and deployment preparation (2026-11-20)
+
+### Production root cause (verified)
+- https://elune-gis.vercel.app is built by Vercel from GitHub `TiffanyThienny/ELUNE-Library` `main` @ `8c188fb` (2026-10-28), last built 2026-11-18. The build is `vercel.json` → `frontend/`.
+- The live bundle's API base is `http://localhost:5000`. No `VITE_API_URL` is set, so the site runs in browser-only demo mode. **No production backend exists**: there is no hosted API URL in the code, the configs or the bundle.
+- In that commit, `frontend/src/services/mockFallback.ts` produces the fake summary ("…intellectual compounding"). Gemini was never involved.
+- This folder = that commit (ZIP from 2026-11-10) + all fixes from sessions 1–14 (174 changed, 22 new files). None of it has been pushed. `C:\1.PROJECT\PAPER` is a git clone at the older `4e54162`.
+
+### Changes
+- `backend/src/services/gemini.util.ts`: a 429 with a per-day quota id (Google also sends a RetryInfo of about 13 h) is now AI_QUOTA_EXCEEDED, not AI_RATE_LIMITED. Before, each call was retried 3 more times, wasting quota. The message states the reset time.
+- `backend/src/services/ocr.service.ts` + `env.ts` (`PDFTOPPM_PATH`): OCR on Linux/macOS through `pdftoppm` + Tesseract. Before, OCR was Windows-only, so it was impossible on any hosting provider. Windows is unchanged. **The Linux path is NOT TESTED** (no Docker or WSL on this machine).
+- `backend/src/app.ts` + `env.ts` (`TRUST_PROXY`): `trust proxy` behind a host's proxy. Off locally.
+- `frontend/src/services/mockFallback.ts`: the demo audio-tracks endpoint returned fake `.mp3` URLs as a success; it is now an explicit 503.
+- New: `backend/Dockerfile` (Tesseract ind+eng, poppler, `/data` volume, no secrets, no automatic migrations), `backend/.dockerignore`, `backend/production.env.example` (names only), `DEPLOYMENT.md` (runbook).
+- Tests: two classifier cases with the real Google 429 shape; an AQ.-key redaction case. The e2e and OCR-UI expectations are updated for PDF input (a scanned book with AI configured is read from the PDF, not rejected with NEEDS_OCR).
+
+### Verification
+- `ai:check -- --generate` with `gemini-3.7-flash`: key and model OK. Generation got 429, the daily free-tier quota (20/day; Google reports the `gemini-3.8-flash` quota for this model). The reset is about 13 h later.
+- Production start path: `npm run build` + `NODE_ENV=production node dist/server.js` works. CORS allows elune-gis.vercel.app and blocks other origins. Production ignores `GEMINI_API_BASE`.
+- Production-bound frontend build (VITE_API_URL set): none of the fake-summary strings, no `localhost:5000`, no key-shaped string.
+- Tests:
+  - isolated 126/126; integration 17/17 suites (no key)
+  - browser: switch 28/28, categories 22/22, scanned book (notes/bookmarks) 24/24, demo 9/9, AI stand-in 31/31 (NOT Gemini)
+  - e2e and OCR-UI re-run without a key (see the final report)
+- The first e2e/OCR-UI run used the real key. Real requests went to Google (synthetic test PDFs uploaded, then deleted), and all were refused with the daily quota error. Test suites now run with `GEMINI_API_KEY=` unless real AI is intended.
+- Data: "Hai" unchanged (633 page records, 630 DONE + 3 EMPTY, 1,126,703 chars, text sha256 prefix `059d1aaf654c9593`). The pre-existing 11 notes / 11 bookmarks are unchanged; new rows belong only to `@test.local` test accounts.
+
+## Session 15 — AI summary job, error mapping, real Gemini PDF summary + TTS (2026-11-26)
+
+### Root cause of "AI provider unavailable" on book "fs" (cmwwuqp8d0001aw8o0ht0xcrv)
+- The message is AI_SERVICE_UNAVAILABLE: ANY Gemini HTTP >= 500 after 3 retries was collapsed into one text. The request reached Gemini; Gemini answered 5xx (most likely 503 "overloaded", which this model returned again on 2026-11-26 after ~200 s of processing the same 633-page PDF). The exact status was only printed to a console that no longer exists; nothing was stored.
+- The summary job lived only in memory; the backend stopped at 08:21 WIB (OCR of "fs" stuck at 20/633, book left PROCESSING). Nothing survived, nothing was visible on reopen.
+- Further defects found: summaries refused while OCR runs (409) although the PDF is read directly; grounding treated 20 OCR pages as the whole book (PDF summary citations to other pages would be stripped -> rejected); the text fallback would have accepted a summary of 3% of the book; 401/403/500/503/504 shared messages; a saved summary was only shown after clicking Generate; the 5-minute PDF request limit is shorter than the ~6 min the real 633-page request took; TTS chunks were never retried and a long narration did not fit one HTTP request.
+
+### Changes
+- DB (additive migration 20261126090000_add_summary_jobs): table summary_jobs + enum SummaryJobStatus (QUEUED, UPLOADING, READING_PDF, ANALYZING_CONTENT, GENERATING_SUMMARY, VALIDATING_SUMMARY, SAVING_SUMMARY, COMPLETED, FAILED). Unique activeKey = one active job per book. Server-only diagnostics (stage timings, HTTP status, redacted provider message, retries, token usage). Restart -> active jobs FAILED (JOB_INTERRUPTED), uploaded Gemini file deleted.
+- gemini.util.ts: 401 AI_INVALID_KEY, 403 AI_PERMISSION_DENIED, 404 AI_MODEL_UNAVAILABLE, 429 quota/rate, 503 AI_OVERLOADED, 504 AI_TIMEOUT, 500 AI_SERVICE_UNAVAILABLE ("internal error (HTTP 500)"), 400 AI_BAD_REQUEST, bad JSON AI_INVALID_RESPONSE.
+- ai.service.ts: DB-backed job runner; PDF input while OCR runs; text fallback only with >= 90% page coverage and only after PDF-specific failures (not 503/quota); PDF_PROCESSING_FAILED / SOURCE_PDF_UNAVAILABLE; responseMimeType JSON + one retry on malformed JSON; 10-min PDF request limit; six-section summary (overview, chapters, key concepts, details/examples, takeaways, conclusion); prompt says app title/author may be placeholders.
+- summary-grounding.ts: 'partial-text' mode; whole-book citation spread; all six sections required.
+- New GET /api/ai/summary/book/:id (saved summary + public job status; exempt from AI rate limit).
+- narration.service.ts: reads the saved summary (summaryId returned), citations not spoken, per-chunk retry (no audio / 5xx / per-minute 429), finished chunks cached on disk, background synthesis with 202 + chunk progress, 180 s per chunk.
+- Frontend: SummaryPanel (loads saved summary + running/failed job on open, real stage labels, one title per error code, Try again), ReaderContext loads the saved summary for narration, api.ts polling, AudioPlayer chunk progress.
+
+### Tests
+- isolated 135/135; integration 17/17 (no key); frontend unit 32/32; both typechecks; build.
+- Stand-in (NOT Gemini): browser AI 49/49; PDF pipeline (633-page copy, 0 OCR) 17/17. Regression: scanned-book notes/bookmarks/progress 24/24, library switch 28/28. browser-reader-check.mjs is stale (PAPER :5000 + PAPER book ids) and not applicable here.
+
+### Real Gemini (gemini-3.7-flash), one run, test-account copy cmwwyh4p60001awxcryglojdx (same PDF bytes as "fs", 15/633 OCR'd)
+- 407 s: upload 37 s, one 503 overloaded after ~200 s, retry answered in 363 s (349,329 prompt tokens, 7,556 output). Grounding partial-text passed: 373 cited pages (pp. 12-631), 6/7 checkable statements matched. Saved as summary cmwwys9mu0003aw3o4a6o0ogo.
+- Content: names the real book (Sejarah Dunia yang Disembunyikan, Jonathan Black), 32 chapters with printed titles, details agree with the 2026-11-20 spot checks. importantDetails/keyTakeaways were empty -> prompt + gate now require them (verified with stand-in only).
+- Real TTS (gemini-2.5-flash-preview-tts): 14 chunks needed. Run 1: chunk 3 HTTP 200 without audio (no retry then). Run 2: chunk 6 no audio -> retry succeeded; chunks 1-8 cached (~12 min real speech); chunk 9 -> daily TTS quota 429 (not retried). Narration not yet complete.
+
+## Session 16 — "Gemini unreachable", OCR audit, structured summary output (2026-11-26)
+
+### Root cause of "Gemini unreachable" (book "fs", job cmwx09o1y000jawzsa8ogz6gu)
+- Upload OK -> first PDF request 503 -> retry failed with SDK message "fetch failed" 309 s later -> deleting the file on Google worked right after. Not a network outage.
+- Node's global fetch (undici 7.29, Node 24) aborts when response headers have not arrived after 300 s (headersTimeout). Reproduced locally: stock fetch fails after 307 s with cause UND_ERR_HEADERS_TIMEOUT although an AbortController allowed 600 s. Gemini answers a 633-page PDF request after 290-363 s.
+- The Gemini SDK keeps only err.message ("fetch failed") and drops err.cause, so the classifier could only say "network error".
+- Network checks: no proxy variables; DNS 7 ms; TLS 1.3 valid Google certificate; HTTPS model lookup 197 ms; countTokens 200. Key (53 chars) and model load at runtime.
+
+### Changes
+- New backend/src/config/http.ts (installed from gemini.util.ts): global undici Agent (headers/body 15 min, connect 30 s; real limits stay the per-request AbortControllers) and the fetch failure cause appended to the message. Dependency undici@7.29.0 (= Node's bundled version).
+- gemini.util.ts: transport failures separated: response timeout (AI_TIMEOUT), DNS failure, connection refused, connection reset, connection timeout, TLS/certificate (AI_NETWORK_ERROR with networkCause), unknown network error.
+- ai.service.ts: job status writes serialized (a race could leave READING_PDF stored while the job was generating); responseSchema (required fields, minItems) for the summary — in 3 of 3 real runs Gemini left importantDetails/keyTakeaways empty with a prompt-only JSON request.
+- OcrPanel: EMPTY pages are "without text (blank or image-only)": page 27 is blank, page 5 is a full-page 1614 engraving.
+- New test backend/tests/http-transport-check.ts (refused / reset / DNS / timeout / TLS classification; --long: a 310 s answer arrives).
+
+### OCR "fs"
+- Ran in the background, persisted per page, resumed only the batch interrupted by the crash (pages 21-30, attempts 2), pages 1-20 attempted once, no duplicate blocks. Finished 04:19 UTC: 630 DONE, 3 EMPTY, READY. Sections ("Pages X–Y", 12 at the check; also Hai 64): no overlap, no empty sections, every block inside its range.
+
+### Real Gemini (fs, as owner, one job)
+- Upload 21 s; PDF request 1 answered after 314 s (> 300 s: would have failed before the fix), grounding: 111 cited statements, 97 supported, word ratio 0.96 — rejected only because importantDetails/keyTakeaways were empty; attempt 2 (after per-minute 429s) same; text fallback: parts 1-6 done (cached), then 503s. Job FAILED AI_OVERLOADED, nothing saved.
+- Then the daily free-tier quota (GenerateRequestsPerDayPerProjectPerModel-FreeTier) was used up; the schema change is NOT yet verified with real Gemini.
+
+### Tests
+- isolated 135/135, integration 17/17, transport check all pass (incl. 310 s), stand-in browser AI 49/49, stand-in PDF pipeline 17/17, frontend unit 32/32, build OK.
+
+## Session 17 — Real verification on "fs" (2026-11-26, afternoon)
+
+- Backend :5050 runs the real configuration (no GEMINI_API_BASE); OCR "fs" READY 630 DONE + 3 EMPTY of 633; no summary saved yet; 6 text parts cached.
+- TTS: chunk size 1500 -> 3000 chars (a full summary needed ~14 requests, more than the ~12 TTS requests/day observed on the free tier; now ~7), per-chunk timeout 300 s. isolated 135/135.
+- Real Gemini (gemini-3.7-flash), after the 08:00 UTC daily reset:
+  - 12:29 UTC job (PDF): upload 80 s, 4/4 attempts HTTP 503 "high demand". Nothing saved, file deleted.
+  - 13:22 UTC job (PDF): upload 56 s, 4/4 attempts 503 (one after ~5 min of processing).
+  - 13:29 UTC job (SUMMARY_INPUT=text, parts 1-6 reused): part 7 4/4 503.
+  - Probe, single requests without retry: part 8 -> 503 after 7 s, part 7 -> 503 after 66 s. Not content-specific: general overload of gemini-3.7-flash for this key.
+  - The responseSchema (six required sections) is therefore still NOT verified with real Gemini; TTS for "fs" not started (needs a saved summary).
+- Verification scripts kept for the next run: backend/scripts/_real_fs_tmp.ts (one summary job), _verify_summary_tmp.ts (six sections, page references, grounding re-check, reopen path), _verify_audio_tmp.ts (real TTS with chunk resume + browser playback of the WAV).

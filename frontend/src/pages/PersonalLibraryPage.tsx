@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { CoverImage } from '../components/CoverImage';
 import { Book } from '../types';
 import { libraryService, bookService, resolveAssetUrl } from '../services/api';
 import { BookCard } from '../components/BookCard';
@@ -42,32 +43,51 @@ export const PersonalLibraryPage: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
 
+  // null = loaded fine. Otherwise the reason the shelves may be incomplete; never
+  // shown as an empty library (that would claim the user has no books).
+  const [loadError, setLoadError] = useState<{ message: string; sessionExpired: boolean } | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+
   useEffect(() => {
+    let cancelled = false;
     const fetchData = async () => {
       setLoading(true);
-      try {
-        const [libRes, uploadRes] = await Promise.all([
-          libraryService.getMyLibrary(),
-          bookService.getMyUploads(),
-        ]);
+      setLoadError(null);
+      // Independent requests: a failure of one list must not discard the other.
+      const [libRes, uploadRes] = await Promise.allSettled([
+        libraryService.getMyLibrary(),
+        bookService.getMyUploads(),
+      ]);
+      if (cancelled) return;
 
-        if (libRes.success) {
-          const items = libRes.data?.library || (Array.isArray(libRes.data) ? libRes.data : []);
-          setLibraryBooks(items);
-        }
-        if (uploadRes.success) {
-          const uploads = uploadRes.data?.books || (Array.isArray(uploadRes.data) ? uploadRes.data : []);
-          setUploadedBooks(uploads);
-        }
-      } catch (err) {
-        console.error('Failed to load library items', err);
-      } finally {
-        setLoading(false);
+      if (libRes.status === 'fulfilled' && libRes.value.success) {
+        const d: any = libRes.value.data;
+        setLibraryBooks(d?.library || (Array.isArray(d) ? d : []));
       }
+      if (uploadRes.status === 'fulfilled' && uploadRes.value.success) {
+        const d: any = uploadRes.value.data;
+        setUploadedBooks(d?.books || (Array.isArray(d) ? d : []));
+      }
+      const failure = [libRes, uploadRes].find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
+      if (failure) {
+        const err: any = failure.reason;
+        console.error('Failed to load library items', err);
+        const sessionExpired = err?.status === 401;
+        setLoadError({
+          sessionExpired,
+          message: sessionExpired
+            ? 'Your session has expired. Please sign in again to see your library.'
+            : err?.message || 'Your library could not be loaded.',
+        });
+      }
+      setLoading(false);
     };
 
     fetchData();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
 
   // Merge unique books across saved library and user uploads
   const combinedBooks = useMemo(() => {
@@ -494,10 +514,25 @@ export const PersonalLibraryPage: React.FC = () => {
         </div>
       )}
 
+      {loadError && !loading && (
+        <div role="alert" className="mb-6 p-4 rounded-2xl border border-amber-200 bg-amber-50 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+          <span>{loadError.message}</span>
+          {loadError.sessionExpired ? (
+            <Link to="/login" state={{ from: { pathname: '/library' } }} className="px-4 py-2 rounded-xl bg-[#2C2421] text-white font-semibold">
+              Sign in
+            </Link>
+          ) : (
+            <button onClick={() => setReloadKey((k) => k + 1)} className="px-4 py-2 rounded-xl bg-[#2C2421] text-white font-semibold">
+              Try again
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Main Content Area */}
       {loading ? (
         <LoadingState message="Accessing your personal archives..." />
-      ) : processedBooks.length > 0 ? (
+      ) : loadError && processedBooks.length === 0 ? null : processedBooks.length > 0 ? (
         viewMode === 'grid' ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 sm:gap-6">
             {processedBooks.map((book) => {
@@ -543,17 +578,16 @@ export const PersonalLibraryPage: React.FC = () => {
                       to={`/book/${book.id}`}
                       className="w-12 h-16 shrink-0 rounded-xl overflow-hidden bg-[#FAF7F2] border border-[#E8DFD3] shadow-2xs"
                     >
-                      {book.coverUrl ? (
-                        <img
-                          src={resolveAssetUrl(book.coverUrl) || undefined}
-                          alt={book.title}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full bg-gradient-to-br from-[#EBDDC8] to-[#D9C8B4] p-1.5 flex flex-col justify-end text-[8px] font-bold text-[#2C2421]">
-                          <span className="line-clamp-2 leading-tight">{book.title}</span>
-                        </div>
-                      )}
+                      <CoverImage
+                        coverUrl={book.coverUrl}
+                        alt={book.title}
+                        className="w-full h-full object-cover"
+                        fallback={
+                          <div className="w-full h-full bg-gradient-to-br from-[#EBDDC8] to-[#D9C8B4] p-1.5 flex flex-col justify-end text-[8px] font-bold text-[#2C2421]">
+                            <span className="line-clamp-2 leading-tight">{book.title}</span>
+                          </div>
+                        }
+                      />
                     </Link>
 
                     {/* Book Metadata */}

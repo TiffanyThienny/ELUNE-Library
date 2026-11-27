@@ -1,4 +1,5 @@
 import React from 'react';
+import { CoverImage } from './CoverImage';
 import { Link } from 'react-router-dom';
 import { Book } from '../types';
 import { resolveAssetUrl } from '../services/api';
@@ -32,16 +33,13 @@ export const BookCard: React.FC<BookCardProps> = ({
     <div className="group flex flex-col bg-white rounded-2xl border border-[#E8DFD3] overflow-hidden shadow-xs hover:shadow-md transition-all duration-300 hover:-translate-y-1">
       {/* Cover image container */}
       <Link to={`/book/${book.id}`} className="relative aspect-[3/4] w-full overflow-hidden bg-[#FAF7F2]">
-        {book.coverUrl ? (
-          <img
-            src={resolveAssetUrl(book.coverUrl) || undefined}
-            alt={book.title}
-            className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-            loading="lazy"
-          />
-        ) : (
-          fallbackCover
-        )}
+        <CoverImage
+          coverUrl={book.coverUrl}
+          alt={book.title}
+          className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+          loading="lazy"
+          fallback={fallbackCover}
+        />
 
         {/* Visibility / Status Badges — Only shown in Personal Library / Uploads contexts */}
         {showStatus && (
@@ -95,7 +93,7 @@ export const BookCard: React.FC<BookCardProps> = ({
       <div className="p-4 flex-1 flex flex-col justify-between">
         <div>
           <div className="flex items-center justify-between text-xs text-[#8C7355] font-medium mb-1">
-            <span>{book.category?.name || 'General'}</span>
+            <span>{book.category?.name || 'Uncategorized'}</span>
             <span>{book.totalPages} pages</span>
           </div>
 

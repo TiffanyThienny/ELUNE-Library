@@ -91,7 +91,7 @@ export const AdminBooksPage: React.FC = () => {
                         {b.uploader?.name || 'Unknown'}
                       </td>
                       <td className="py-3.5 px-4 text-[#665A4F]">
-                        {b.category?.name || 'General'}
+                        {b.category?.name || 'Uncategorized'}
                       </td>
                       <td className="py-3.5 px-4">
                         {b.visibility === 'PRIVATE' ? (

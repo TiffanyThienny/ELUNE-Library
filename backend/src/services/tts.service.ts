@@ -22,28 +22,19 @@ export interface ITTSProvider {
 }
 
 /**
- * Placeholder for cloud audio providers (OpenAI TTS, ElevenLabs, Google Cloud Text-to-Speech)
+ * No generic server TTS provider is configured. (The former placeholder returned a
+ * made-up audio URL and stored it as if audio had been generated.) Generated book
+ * audio is the summary narration: POST /api/ai/narration/book/:bookId.
  */
-export class ExternalTTSProvider implements ITTSProvider {
-  name = 'ExternalCloudTTS';
+export class UnconfiguredTTSProvider implements ITTSProvider {
+  name = 'none';
 
   isConfigured(): boolean {
-    return Boolean(process.env.TTS_API_KEY);
+    return false;
   }
 
-  async synthesize(req: TTSRequest): Promise<TTSResult> {
-    if (!this.isConfigured()) {
-      throw new Error(
-        'TTS Provider is not configured. Please set TTS_API_KEY in environment variables or use Web Speech synthesis.'
-      );
-    }
-
-    // In a real cloud integration, audio file is streamed and saved to storage
-    return {
-      audioUrl: '/audio/sample-cloud-narration.mp3',
-      duration: Math.ceil(req.text.split(/\s+/).length / 2.5),
-      provider: this.name
-    };
+  async synthesize(): Promise<TTSResult> {
+    throw new Error('No generic text-to-speech provider is configured.');
   }
 }
 
@@ -51,7 +42,7 @@ export class TTSService {
   private provider: ITTSProvider;
 
   constructor(provider?: ITTSProvider) {
-    this.provider = provider || new ExternalTTSProvider();
+    this.provider = provider || new UnconfiguredTTSProvider();
   }
 
   setProvider(provider: ITTSProvider) {
@@ -65,7 +56,7 @@ export class TTSService {
 
     if (!this.provider.isConfigured()) {
       throw new Error(
-        `TTS provider "${this.provider.name}" is not configured on this server. The frontend can use browser Web Speech API as peaceful built-in client narration.`
+        'Free-text speech synthesis is not available on this server. Book audio is generated from the AI summary: POST /api/ai/narration/book/:bookId.'
       );
     }
 

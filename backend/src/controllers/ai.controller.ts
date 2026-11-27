@@ -3,6 +3,8 @@ import { aiService } from '../services/ai.service';
 import { prisma } from '../config/prisma';
 import { sendSuccess, sendError } from '../utils/response.util';
 import { ensureBookAccess } from '../utils/bookAccess.util';
+import { narrationService } from '../services/narration.service';
+import { publicJob } from '../services/summary-job.store';
 
 export const summarizeBook = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -12,17 +14,37 @@ export const summarizeBook = async (req: Request, res: Response): Promise<void> 
 
     if (!(await ensureBookAccess(req, res, bookId))) return;
 
-    const summary = await aiService.summarizeBook(bookId, userId, forceRefresh);
-    sendSuccess(res, summary, 'Book summary generated/retrieved successfully');
+    // Long books are summarized in the background: 202 + progress while the job runs,
+    // the client asks again (the request joins the running job) until it is done.
+    const outcome = await aiService.requestBookSummary(bookId, userId, forceRefresh);
+    if (outcome.state === 'running') {
+      sendSuccess(res, { state: 'running', progress: outcome.progress, jobId: outcome.jobId }, 'The summary is being generated', 202);
+      return;
+    }
+    sendSuccess(res, outcome.summary, 'Book summary generated/retrieved successfully');
   } catch (error: any) {
     // Expected, user-actionable failures (no text / needs OCR / not found) keep
     // their status and message. Anything else is a generic 500 without internals.
-    if (error?.statusCode && error.statusCode < 500) {
+    if (error?.statusCode && error?.code) { // typed, sanitized service errors (4xx, 502 provider, 503 not configured)
       sendError(res, error.message, error.code || 'SUMMARY_UNAVAILABLE', error.statusCode);
       return;
     }
     console.error('summarizeBook error:', error);
     sendError(res, 'The summary could not be generated. Please try again.', 'SUMMARY_FAILED', 500);
+  }
+};
+
+/** The book's saved AI summary (or null) and its latest summary job (status only, no diagnostics). */
+export const getBookSummary = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { bookId } = req.params;
+    if (!(await ensureBookAccess(req, res, bookId))) return;
+    const [summary, job] = await Promise.all([aiService.getSavedBookSummary(bookId), aiService.summaryJobStatus(bookId)]);
+    res.setHeader('Cache-Control', 'private, no-store');
+    sendSuccess(res, { summary, job: publicJob(job) }, summary ? 'Saved summary' : 'No saved summary');
+  } catch (error: any) {
+    console.error('getBookSummary error:', error?.name || error);
+    sendError(res, 'The summary status could not be loaded.', 'SUMMARY_STATUS_FAILED', 500);
   }
 };
 
@@ -42,7 +64,7 @@ export const summarizeChapter = async (req: Request, res: Response): Promise<voi
     const summary = await aiService.summarizeChapter(chapterId, userId, forceRefresh);
     sendSuccess(res, summary, 'Chapter summary generated/retrieved successfully');
   } catch (error: any) {
-    if (error?.statusCode && error.statusCode < 500) {
+    if (error?.statusCode && error?.code) { // typed, sanitized service errors (4xx, 502 provider, 503 not configured)
       sendError(res, error.message, error.code || 'SUMMARY_UNAVAILABLE', error.statusCode);
       return;
     }
@@ -70,8 +92,8 @@ export const askBookQuestion = async (req: Request, res: Response): Promise<void
 
     if (!(await ensureBookAccess(req, res, bookId))) return;
 
-    const answer = await aiService.askBookQuestion(bookId, question.trim(), userId);
-    sendSuccess(res, { question, answer }, 'AI answer generated successfully');
+    const result = await aiService.askBookQuestion(bookId, question.trim(), userId);
+    sendSuccess(res, { question, ...result }, result.found ? 'AI answer generated successfully' : 'The book does not answer this question');
   } catch (error: any) {
     if (error?.statusCode) {
       sendError(res, error.message, error.code || 'QA_FAILED', error.statusCode);
@@ -117,7 +139,7 @@ export const generateFlashcards = async (req: Request, res: Response): Promise<v
     const flashcards = await aiService.generateFlashcards(bookId, userId);
     sendSuccess(res, { flashcards }, 'Flashcards generated successfully');
   } catch (error: any) {
-    if (error?.statusCode && error.statusCode < 500) {
+    if (error?.statusCode && error?.code) { // typed, sanitized service errors (4xx, 502 provider, 503 not configured)
       sendError(res, error.message, error.code || 'FLASHCARDS_UNAVAILABLE', error.statusCode);
       return;
     }
@@ -154,7 +176,7 @@ export const generateQuiz = async (req: Request, res: Response): Promise<void> =
     const quiz = await aiService.generateQuiz(bookId, userId);
     sendSuccess(res, { quiz }, 'Quiz generated successfully');
   } catch (error: any) {
-    if (error?.statusCode && error.statusCode < 500) {
+    if (error?.statusCode && error?.code) { // typed, sanitized service errors (4xx, 502 provider, 503 not configured)
       sendError(res, error.message, error.code || 'QUIZ_UNAVAILABLE', error.statusCode);
       return;
     }
@@ -204,11 +226,55 @@ export const generateMindMap = async (req: Request, res: Response): Promise<void
     const mindmap = await aiService.generateMindMap(bookId);
     sendSuccess(res, mindmap, 'Mind map generated successfully');
   } catch (error: any) {
-    if (error?.statusCode && error.statusCode < 500) {
+    if (error?.statusCode && error?.code) { // typed, sanitized service errors (4xx, 502 provider, 503 not configured)
       sendError(res, error.message, error.code || 'MINDMAP_UNAVAILABLE', error.statusCode);
       return;
     }
     console.error('generateMindMap error:', error);
     sendError(res, 'Failed to generate mind map', error.message, 500);
+  }
+};
+
+/** Generate (or reuse) the audio narration of the book's AI summary. */
+export const narrateBookSummary = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { bookId } = req.params;
+    if (!(await ensureBookAccess(req, res, bookId))) return;
+    const r = await narrationService.narrateBookSummary(bookId, req.user?.id);
+    if ('state' in r) {
+      // Long narration: synthesis continues on the server; the client asks again for the result.
+      sendSuccess(res, r, `Generating narration audio: ${r.chunksDone} of ${r.chunksTotal} parts done`, 202);
+      return;
+    }
+    sendSuccess(
+      res,
+      { ...r, audioUrl: `/api/ai/narration/book/${encodeURIComponent(bookId)}/audio?h=${r.hash}`, kind: 'generated-audio-file' },
+      r.cached ? 'Narration audio reused (summary unchanged)' : 'Narration audio generated'
+    );
+  } catch (error: any) {
+    if (error?.statusCode && error?.code) {
+      sendError(res, error.message, error.code, error.statusCode);
+      return;
+    }
+    console.error('narrateBookSummary error:', error?.name || error);
+    sendError(res, 'The narration could not be generated. Please try again.', 'NARRATION_FAILED', 500);
+  }
+};
+
+/** Stream a generated narration (access-checked; Range supported for seeking). */
+export const getNarrationAudio = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { bookId } = req.params;
+    if (!(await ensureBookAccess(req, res, bookId))) return;
+    const file = await narrationService.narrationFile(bookId, String(req.query.h || ''));
+    if (!file) {
+      sendError(res, 'Narration audio not found for this book.', 'NOT_FOUND', 404);
+      return;
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.sendFile(file, { headers: { 'Content-Type': 'audio/wav' } });
+  } catch (error: any) {
+    console.error('getNarrationAudio error:', error?.name || error);
+    sendError(res, 'Failed to serve narration audio', 'NARRATION_FAILED', 500);
   }
 };

@@ -17,12 +17,12 @@ export const getLibrary = async (req: Request, res: Response): Promise<void> => 
       where: { uploadedBy: userId },
       select: { id: true }
     });
-    for (const ub of uploadedBooks) {
-      await prisma.userBook.upsert({
-        where: { userId_bookId: { userId, bookId: ub.id } },
-        update: {},
-        create: { userId, bookId: ub.id }
-      }).catch(() => {});
+    // One statement instead of one sequential upsert per upload on every GET.
+    if (uploadedBooks.length > 0) {
+      await prisma.userBook.createMany({
+        data: uploadedBooks.map((ub) => ({ userId, bookId: ub.id })),
+        skipDuplicates: true
+      });
     }
 
     const userBooks = await prisma.userBook.findMany({

@@ -127,7 +127,7 @@ export const AdminPendingReviewsPage: React.FC = () => {
                   ) : (
                     <div className="w-full h-full bg-gradient-to-br from-[#EBDDC8] to-[#D9C8B4] p-4 flex flex-col justify-end text-[#2C2421]">
                       <span className="text-[10px] font-bold text-[#8C7355] uppercase">
-                        {book.category?.name || 'General'}
+                        {book.category?.name || 'Uncategorized'}
                       </span>
                       <h4 className="font-serif-literata font-bold text-sm line-clamp-2 mt-0.5">
                         {book.title}

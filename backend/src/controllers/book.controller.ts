@@ -46,7 +46,7 @@ export const formatBookForResponse = (book: any, progress?: any) => {
     author: book.author,
     category: book.category
       ? { id: book.category.id, name: book.category.name, slug: book.category.slug }
-      : { id: book.categoryId || '', name: 'General', slug: 'general' },
+      : { id: book.categoryId || '', name: 'Uncategorized', slug: 'uncategorized' },
     categoryId: book.categoryId,
     coverBg: book.coverBg || 'linear-gradient(135deg, #8C7355 0%, #4A3E3D 100%)',
     coverTextColor: book.coverTextColor || '#FAF0E6',
@@ -315,7 +315,7 @@ export const getMyUploads = async (req: Request, res: Response): Promise<void> =
       description: b.description,
       category: b.category
         ? { id: b.category.id, name: b.category.name, slug: (b.category as any).slug }
-        : { id: b.categoryId || '', name: 'General', slug: 'general' },
+        : { id: b.categoryId || '', name: 'Uncategorized', slug: 'uncategorized' },
       categoryId: b.categoryId,
       coverBg: b.coverBg,
       coverTextColor: b.coverTextColor,
@@ -489,6 +489,15 @@ export const uploadBook = async (req: Request, res: Response): Promise<void> => 
         uploadIdempotency.begin(req.user.id, req.body.clientUploadId);
       }
       idempotencyKey = req.body.clientUploadId;
+    }
+
+    // The selected category must exist (otherwise the insert fails on the foreign key).
+    if (req.body.categoryId) {
+      const cat = await prisma.category.findUnique({ where: { id: String(req.body.categoryId) }, select: { id: true } });
+      if (!cat) {
+        sendError(res, 'The selected category does not exist. Choose another category.', 'INVALID_CATEGORY', 400);
+        return;
+      }
     }
 
     // Handle uploaded cover image if provided
@@ -788,12 +797,21 @@ export const startBookOcr = async (req: Request, res: Response): Promise<void> =
       sendError(res, 'Only the owner of this book can run OCR on it.', 'FORBIDDEN', 403);
       return;
     }
-    if (!book.isScanned) {
-      sendError(res, 'This PDF already has a text layer; OCR is not needed.', 'OCR_NOT_NEEDED', 400);
+    // Optional page range: a small test, or a user-approved part of a large book.
+    const num = (v: unknown) => (v === undefined || v === null || v === '' ? undefined : Number(v));
+    const fromPage = num(req.body?.fromPage);
+    const toPage = num(req.body?.toPage);
+    if ([fromPage, toPage].some((v) => v !== undefined && (!Number.isInteger(v) || v < 1 || v > book.totalPages)) || (fromPage && toPage && fromPage > toPage)) {
+      sendError(res, `fromPage/toPage must be whole page numbers between 1 and ${book.totalPages}.`, 'VALIDATION_ERROR', 400);
       return;
     }
-    const job = await ocrService.start(book);
-    sendSuccess(res, { ocr: job }, 'OCR started', 202);
+    // Only pages without readable text are processed; a text PDF simply has none.
+    const job = await ocrService.start(book, { fromPage, toPage });
+    if (job.state === 'running') {
+      sendSuccess(res, { ocr: job }, 'OCR started', 202);
+    } else {
+      sendSuccess(res, { ocr: job }, 'No page in this range needs OCR; nothing was reprocessed.', 200);
+    }
   } catch (error: any) {
     if (error?.statusCode && error.statusCode < 600) {
       sendError(res, error.message, error.code || 'OCR_ERROR', error.statusCode);
@@ -813,7 +831,7 @@ export const getBookOcrStatus = async (req: Request, res: Response): Promise<voi
     });
     if (!book) { sendError(res, 'Book not found', 'NOT_FOUND', 404); return; }
     if (!canUserAccessBook(book, req.user)) { sendError(res, 'Access denied', 'FORBIDDEN', 403); return; }
-    const job = ocrService.status(book.id);
+    const job = await ocrService.status(book);
     sendSuccess(res, {
       supported: isOcrSupported(),
       isScanned: book.isScanned,
@@ -983,7 +1001,7 @@ export const getBookContent = async (req: Request, res: Response): Promise<void>
           title: book.title,
           author: book.author,
           description: book.description,
-          category: book.category ? book.category.name : 'General',
+          category: book.category ? book.category.name : 'Uncategorized',
           totalPages: book.totalPages,
           fileUrl: book.fileUrl,
           fileType: book.fileType,

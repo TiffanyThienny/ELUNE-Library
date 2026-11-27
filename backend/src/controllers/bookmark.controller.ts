@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/prisma';
 import { sendSuccess, sendError } from '../utils/response.util';
-import { ensureParagraphAnchorAccess } from '../utils/bookAccess.util';
+import { ensureBookAccess, ensureParagraphAnchorAccess } from '../utils/bookAccess.util';
 
 export const getBookBookmarks = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -12,6 +12,9 @@ export const getBookBookmarks = async (req: Request, res: Response): Promise<voi
       sendError(res, 'Authentication required', 'UNAUTHORIZED', 401);
       return;
     }
+
+    // These rows embed the anchored paragraph text: only readers of the book may list them.
+    if (!(await ensureBookAccess(req, res, bookId))) return;
 
     const bookmarks = await prisma.bookmark.findMany({
       where: { userId, bookId },

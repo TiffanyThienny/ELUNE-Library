@@ -92,7 +92,7 @@ export const getReaderData = async (req: Request, res: Response): Promise<void> 
           title: book.title,
           author: book.author,
           description: book.description,
-          category: book.category ? book.category.name : 'General',
+          category: book.category ? book.category.name : 'Uncategorized',
           coverBg: book.coverBg,
           coverTextColor: book.coverTextColor,
           coverUrl: presentCoverUrl(book),

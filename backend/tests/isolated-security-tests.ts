@@ -118,6 +118,9 @@ function buildPdf(stream: string, withImage = false): Buffer {
   return Buffer.from(body, 'latin1');
 }
 
+/** Rows of the stubbed summary_jobs table. */
+const SUMMARY_JOBS: any[] = [];
+
 function installPrismaStubs(prisma: any) {
   const fail = (what: string) => async () => { throw new Error(`Unexpected DB call in isolated test: ${what}`); };
   const pick = (obj: any, select?: any) => {
@@ -159,6 +162,22 @@ function installPrismaStubs(prisma: any) {
   // Cached AI artefacts that would leak private content if access is not checked.
   prisma.summary.findFirst = async () => ({ content: JSON.stringify({ quickOverview: SECRET_TEXT, mainIdeas: [], keyTakeaways: [], importantConcepts: [], summary: SECRET_TEXT, keyPoints: [] }) });
   prisma.summary.create = async ({ data }: any) => data;
+  prisma.summary.findMany = async () => [{ id: 's-secret', updatedAt: new Date(), content: JSON.stringify({ quickOverview: SECRET_TEXT, mainIdeas: [], keyTakeaways: [], importantConcepts: [], summary: SECRET_TEXT, keyPoints: [] }) }];
+  prisma.bookPage.count = async () => 0;
+  // summary_jobs: in-memory table with the unique activeKey of the real schema.
+  prisma.summaryJob = {
+    create: async ({ data }: any) => {
+      if (data.activeKey && SUMMARY_JOBS.some((j) => j.activeKey === data.activeKey)) throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
+      const row = { id: `job-${SUMMARY_JOBS.length + 1}`, status: 'QUEUED', partsDone: 0, partsTotal: 0, partsReused: 0, startedAt: new Date(Date.now() + SUMMARY_JOBS.length), updatedAt: new Date(), finishedAt: null, errorCode: null, errorMessage: null, summaryId: null, input: null, geminiFile: null, ...data };
+      SUMMARY_JOBS.push(row);
+      return { ...row };
+    },
+    findUnique: async ({ where }: any) => SUMMARY_JOBS.find((j) => (where.id ? j.id === where.id : j.activeKey === where.activeKey)) || null,
+    findFirst: async ({ where }: any) => [...SUMMARY_JOBS].filter((j) => j.bookId === where.bookId).sort((a, b) => b.startedAt - a.startedAt)[0] || null,
+    findMany: async ({ where }: any = {}) => SUMMARY_JOBS.filter((j) => (where?.activeKey?.not === null ? j.activeKey != null : true)),
+    update: async ({ where, data }: any) => { const j = SUMMARY_JOBS.find((x) => x.id === where.id); if (!j) throw new Error('not found'); Object.assign(j, data, { updatedAt: new Date() }); return { ...j }; },
+    updateMany: async ({ where, data }: any) => { let count = 0; for (const j of SUMMARY_JOBS) if (j.id === where.id && j.activeKey != null) { Object.assign(j, data, { updatedAt: new Date() }); count++; } return { count }; },
+  };
   prisma.flashcard.findMany = async () => [{ id: 'f1', front: SECRET_TEXT, back: SECRET_TEXT }];
   prisma.flashcard.createMany = async () => ({ count: 0 });
   prisma.flashcard.deleteMany = async () => ({ count: 0 });
@@ -584,34 +603,548 @@ async function main() {
     assert(saved?.currentPage === 5 && saved?.progressPercentage === 50, `not saved: ${JSON.stringify(saved)}`);
   });
 
-  await runTest('CORE AI: book summary (non-AI fallback) is built from THIS book\'s text', async () => {
-    const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
-    const json: any = await res.json();
-    assert(res.status === 200, `Expected 200, got ${res.status}`);
-    assert(JSON.stringify(json.data).includes('Lanterns drift'), `summary not from book text: ${JSON.stringify(json.data).slice(0, 200)}`);
-    assert(!JSON.stringify(json.data).includes('Stoic') && !JSON.stringify(json.data).includes('Inner Sanctuary'), 'placeholder content leaked into summary');
+  // ---- AI contract: a real AI result or a typed error, never substitute content ----
+  const summaryWrites: any[] = [];
+  const chatWrites: any[] = [];
+  (prisma as any).summary.create = async ({ data }: any) => { summaryWrites.push(data); return { id: `sum-${summaryWrites.length}`, createdAt: new Date(), ...data }; };
+  (prisma as any).aIChat.create = async ({ data }: any) => { chatWrites.push(data); return data; };
+
+  // ---- Gemini error classification (no key or provider text may leak) ----
+  const { classifyGeminiError, redactKeys } = await import('../src/services/gemini.util');
+  await runTest('GEMINI errors: each failure class maps to its own code and HTTP status', async () => {
+    const cases: [any, string, number][] = [
+      [{ status: 400, message: 'API key not valid. Please pass a valid API key.', errorDetails: [{ reason: 'API_KEY_INVALID' }] }, 'AI_INVALID_KEY', 503],
+      [{ status: 403, message: 'Permission denied' }, 'AI_PERMISSION_DENIED', 503],
+      [{ status: 404, message: 'models/x is not found' }, 'AI_MODEL_UNAVAILABLE', 503],
+      [{ status: 429, message: 'You exceeded your current quota, please check your plan and billing details.' }, 'AI_QUOTA_EXCEEDED', 429],
+      [{ status: 429, message: 'Resource has been exhausted' }, 'AI_RATE_LIMITED', 429],
+      // Real free-tier body (2026-11-20): per-day quota id AND a RetryInfo delay of ~13 h -> quota, not a rate limit.
+      [{ status: 429, message: 'You exceeded your current quota, please check your plan and billing details. Generate content requests per day limit exceeded on Free Tier. Please retry in 13h11m49s.',
+        errorDetails: [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' }] }, { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '47509s' }] }, 'AI_QUOTA_EXCEEDED', 429],
+      [{ status: 429, message: 'Resource has been exhausted (e.g. check quota).',
+        errorDetails: [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaId: 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier' }] }, { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '31s' }] }, 'AI_RATE_LIMITED', 429],
+      [{ status: 401, message: 'Request had invalid authentication credentials. UNAUTHENTICATED' }, 'AI_INVALID_KEY', 503],
+      // The distinct server failures are no longer one "temporarily unavailable" message.
+      [{ status: 503, message: '[503 Service Unavailable] The model is overloaded. Please try again later. UNAVAILABLE' }, 'AI_OVERLOADED', 503],
+      [{ status: 500, message: '[500 Internal Server Error] An internal error has occurred. INTERNAL' }, 'AI_SERVICE_UNAVAILABLE', 502],
+      [{ status: 504, message: '[504 Gateway Timeout] Deadline exceeded. DEADLINE_EXCEEDED' }, 'AI_TIMEOUT', 504],
+      [{ name: 'AbortError', message: 'This operation was aborted' }, 'AI_TIMEOUT', 504],
+      [Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }), 'AI_NETWORK_ERROR', 503],
+      // What the SDK reported for book "fs" on 2026-11-26: undici's 300 s headers timeout, cause appended by config/http.ts.
+      [{ name: 'GoogleGenerativeAIError', message: '[GoogleGenerativeAI Error]: Error fetching from https://generativelanguage.googleapis.com/v1beta/models/m:generateContent: fetch failed (UND_ERR_HEADERS_TIMEOUT: Headers Timeout Error)' }, 'AI_TIMEOUT', 504],
+      [{ name: 'GoogleGenerativeAIError', message: 'Error fetching from https://x: fetch failed (ECONNRESET: read ECONNRESET)' }, 'AI_NETWORK_ERROR', 503],
+      [{ status: 400, message: 'Invalid JSON payload' }, 'AI_BAD_REQUEST', 502],
+      [new SyntaxError('Unexpected token < in JSON'), 'AI_INVALID_RESPONSE', 502],
+    ];
+    for (const [err, code, status] of cases) {
+      const c = classifyGeminiError(err, 'test');
+      assert(c.code === code && c.statusCode === status, `${JSON.stringify(err).slice(0, 60)} -> ${c.code}/${c.statusCode}, expected ${code}/${status}`);
+    }
+    // Server-only diagnostics keep the provider's HTTP status and status word (never a key).
+    const d = classifyGeminiError({ status: 503, message: 'The model is overloaded. UNAVAILABLE key=AIzaSECRETSECRET0000' }, 'test');
+    assert(d.httpStatus === 503 && d.providerStatus === 'UNAVAILABLE' && !String(d.providerMessage).includes('AIza'), JSON.stringify(d));
+  });
+  await runTest('GEMINI errors: messages never contain API keys or raw provider text', async () => {
+    const key = 'AIzaSyD-1234567890abcdefghijklmnopqrstu';
+    const c = classifyGeminiError({ status: 400, message: `API key not valid: ${key}` }, 'test');
+    assert(!c.message.includes(key) && !c.detail.includes(key), 'key leaked');
+    assert(redactKeys(`url?key=${key}&x=1`) === 'url?key=[redacted]&x=1', redactKeys(`url?key=${key}&x=1`));
+    const newKey = 'AQ.Ab8RN6Lq-example_new_format_key_0123456789xyz';
+    assert(!redactKeys(`key ${newKey} end`).includes('Ab8RN6'), 'new-format AQ. key not redacted');
   });
 
-  await runTest('CORE AI: chapter summary is built from the uploaded chapter text', async () => {
+  // ---- Q&A retrieval and citation checks ----
+  const { chunkPage, rankChunks, verifyCitations, tokenize } = await import('../src/services/retrieval.service');
+  await runTest('RETRIEVAL: long pages are chunked with overlap; every chunk keeps its page number', async () => {
+    const long = Array.from({ length: 40 }, (_, i) => `Sentence number ${i} about the harbor and its lighthouse.`).join(' ');
+    const chunks = chunkPage(long, 400, 80);
+    assert(chunks.length > 3 && chunks.every((c) => c.length <= 400), `${chunks.length} chunks`);
+    const joined = chunks.join(' ');
+    assert(joined.includes('Sentence number 0') && joined.includes('Sentence number 39'), 'text lost while chunking');
+  });
+  await runTest('RETRIEVAL: BM25 ranks the passage with the query terms first; stopwords (id+en) ignored', async () => {
+    const chunks = [
+      { pageNumber: 1, chapterTitle: 'A', text: 'Yang dan di ke dari untuk dengan pada dalam adalah the and of.' },
+      { pageNumber: 7, chapterTitle: 'B', text: 'Penjaga mercusuar bernama Arvid Lund menjaga lampu setiap malam.' },
+      { pageNumber: 9, chapterTitle: 'C', text: 'The harbor council bans copper lanterns.' },
+    ];
+    const r = rankChunks(chunks, 'Siapa nama penjaga mercusuar itu?').sort((a, b) => b.score - a.score);
+    assert(r[0].pageNumber === 7 && r[0].score > 0, `top page ${r[0].pageNumber}`);
+    assert(r.find((c) => c.pageNumber === 1)!.score === 0, 'stopword-only chunk must not match');
+    assert(tokenize('Yang dan the OF').length === 0, 'stopwords removed');
+  });
+  await runTest('CITATIONS: page references not in the retrieved context are removed, valid ones kept', async () => {
+    const v = verifyCitations('Arvid keeps the light (p. 3) and owns a boat (p. 999). See also (hal. 3, 12).', [3, 18]);
+    assert(v.answer === 'Arvid keeps the light (p. 3) and owns a boat. See also (p. 3).', v.answer);
+    assert(JSON.stringify(v.pages) === '[3]' && JSON.stringify(v.removed) === '[12,999]', JSON.stringify(v));
+  });
+
+  // ---- Narration (generated audio) helpers ----
+  const { wavFromPcm, chunkForSpeech, summaryDisplayText, narrationHash } = await import('../src/services/narration.service');
+  await runTest('NARRATION: WAV header is valid 16-bit mono 24 kHz PCM around the samples', async () => {
+    const pcm = Buffer.alloc(48000); // 1 s of silence
+    const wav = wavFromPcm(pcm);
+    assert(wav.toString('ascii', 0, 4) === 'RIFF' && wav.toString('ascii', 8, 12) === 'WAVE' && wav.toString('ascii', 36, 40) === 'data', 'chunk ids');
+    assert(wav.readUInt32LE(4) === 36 + pcm.length && wav.readUInt32LE(40) === pcm.length, 'sizes');
+    assert(wav.readUInt16LE(20) === 1 && wav.readUInt16LE(22) === 1 && wav.readUInt32LE(24) === 24000 && wav.readUInt16LE(34) === 16, 'format');
+  });
+  await runTest('NARRATION: long summaries are chunked at sentence boundaries, nothing lost', async () => {
+    const text = Array.from({ length: 60 }, (_, i) => `Kalimat ringkasan nomor ${i} tentang pelabuhan.`).join(' ');
+    const chunks = chunkForSpeech(text, 300);
+    assert(chunks.length > 5 && chunks.every((c) => c.length <= 300), `${chunks.length} chunks`);
+    assert(chunks.join(' ').replace(/\s+/g, ' ') === text, 'text changed while chunking');
+  });
+  await runTest('NARRATION: reads exactly the AI summary text; a changed summary gets a new cache key', async () => {
+    const t = summaryDisplayText({ quickOverview: 'Overview.', mainIdeas: ['Idea one'], keyTakeaways: [], importantConcepts: [{ title: 'T', explanation: 'E' }] });
+    assert(t === 'Overview.\n\nMain ideas\n• Idea one\n\nImportant concepts\n• T: E', JSON.stringify(t));
+    assert(summaryDisplayText({ quickOverview: '' }) === null && summaryDisplayText(null) === null, 'empty summary -> null');
+    assert(narrationHash('a') !== narrationHash('b') && narrationHash('a') === narrationHash('a') && /^[0-9a-f]{32}$/.test(narrationHash('a')), 'hash');
+  });
+
+  // ---- Page-level OCR rules (book_pages) ----
+  const { classifyPages, contiguousBatches, legacyOcrRanges, normalizePageText } = await import('../src/services/ocr.service');
+  await runTest('OCR pages: text-layer pages are DONE, textless pages PENDING (only those get OCR)', async () => {
+    const rows = classifyPages(5, new Map([[1, 120], [2, 5], [4, 300]]), []);
+    const st = rows.map((r) => `${r.pageNumber}:${r.status}${r.source ? '/' + r.source : ''}`).join(' ');
+    assert(st === '1:DONE/TEXT_LAYER 2:PENDING 3:PENDING 4:DONE/TEXT_LAYER 5:PENDING', st);
+  });
+  await runTest('OCR pages: legacy "Pages X–Y" batches count as processed (blank -> EMPTY, never re-OCR)', async () => {
+    const legacy = legacyOcrRanges(['Pages 1–3', 'Chapter 1', 'Pages 4-4']);
+    assert(JSON.stringify(legacy) === JSON.stringify([{ from: 1, to: 3 }, { from: 4, to: 4 }]), JSON.stringify(legacy));
+    const st = classifyPages(5, new Map([[1, 80], [2, 60]]), legacy).map((r) => `${r.status}${r.source ? '/' + r.source : ''}`).join(' ');
+    assert(st === 'DONE/OCR DONE/OCR EMPTY/OCR EMPTY/OCR PENDING', st);
+  });
+  await runTest('OCR batches: contiguous runs, capped size, gaps split', async () => {
+    const b = contiguousBatches([7, 1, 2, 3, 5, 6, 12], 3).map((x) => `${x.from}-${x.to}`).join(',');
+    assert(b === '1-3,5-7,12-12', b);
+  });
+  await runTest('OCR text: line breaks and hyphenation normalized, nothing added', async () => {
+    const raw = 'Kebun apel di Desa Vel-\nmont\n\nmenghasilkan  buah\f';
+    assert(normalizePageText(raw) === 'Kebun apel di Desa Velmont menghasilkan buah', normalizePageText(raw));
+    assert(normalizePageText('   \n \f') === '', 'blank stays blank');
+  });
+
+  await runTest('CORE AI: no GEMINI_API_KEY -> book summary is 503 AI_NOT_CONFIGURED, no content, nothing cached', async () => {
+    const before = summaryWrites.length;
+    const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
+    const text = await res.text();
+    const json: any = JSON.parse(text);
+    assert(res.status === 503 && json.error === 'AI_NOT_CONFIGURED', `Expected 503 AI_NOT_CONFIGURED, got ${res.status} ${json.error}`);
+    assert(/GEMINI_API_KEY/.test(json.message), 'message must name the missing variable');
+    assert(!text.includes('Lanterns drift') && !json.data, 'no summary content may be returned without AI');
+    assert(summaryWrites.length === before, 'nothing may be cached');
+  });
+
+  await runTest('CORE AI: no GEMINI_API_KEY -> chapter summary is 503 AI_NOT_CONFIGURED', async () => {
     const chapterId = BOOKS[coreBookId].__chapters[0].id;
     const res = await fetch(`${baseUrl}/api/ai/summarize/chapter/${chapterId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
     const json: any = await res.json();
-    assert(res.status === 200, `Expected 200, got ${res.status}`);
-    assert(String(json.data.summary).includes('Lanterns drift'), `chapter summary: ${JSON.stringify(json.data).slice(0, 200)}`);
+    assert(res.status === 503 && json.error === 'AI_NOT_CONFIGURED', `Expected 503, got ${res.status} ${json.error}`);
   });
 
-  await runTest('CORE AI: Q&A (non-AI fallback) quotes the uploaded book, other user denied', async () => {
+  await runTest('CORE AI: no GEMINI_API_KEY -> Q&A is 503 (no passage posing as an answer, no history row); other user 403', async () => {
     const ask = (userId: string) =>
       fetch(`${baseUrl}/api/ai/ask/${coreBookId}`, {
         method: 'POST',
         headers: { ...auth(userId), 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: 'What drifts over the harbor?' })
       });
+    const before = chatWrites.length;
     const own = await ask('u-owner');
-    const ownJson: any = await own.json();
-    assert(own.status === 200 && String(ownJson.data.answer).includes('harbor'), `answer: ${JSON.stringify(ownJson.data).slice(0, 200)}`);
+    const ownText = await own.text();
+    assert(own.status === 503 && JSON.parse(ownText).error === 'AI_NOT_CONFIGURED', `owner expected 503, got ${own.status}`);
+    assert(!ownText.includes('Lanterns drift'), 'book passage returned as an answer');
+    assert(chatWrites.length === before, 'no Q&A history may be saved without an AI answer');
     const other = await ask('u-other');
     assert(other.status === 403, `other user expected 403, got ${other.status}`);
+  });
+
+  // ---- Full-book summary coverage (no sampling) ----
+  const { chunkPagesForSummary, SUMMARY_CHUNK_CHARS, SUMMARY_REDUCE_GROUP } = await import('../src/services/ai.service');
+  await runTest('SUMMARY parts: every page of a 633-page book is in exactly one bounded part, in order, nothing lost', async () => {
+    const pages = Array.from({ length: 633 }, (_, i) => ({ pageNumber: i + 1, text: `Halaman ${i + 1} isi ` + 'kata '.repeat(340) }));
+    const parts = chunkPagesForSummary(pages);
+    assert(parts.length > 12, `expected more than the old 12-part cap, got ${parts.length}`);
+    assert(parts.every((c) => c.text.length <= SUMMARY_CHUNK_CHARS), 'part too long');
+    const joined = parts.map((c) => c.text).join(' ');
+    for (const n of [1, 2, 300, 632, 633]) assert(joined.includes(`[p. ${n}] Halaman ${n} isi`), `page ${n} missing`);
+    assert(parts[0].fromPage === 1 && parts[parts.length - 1].toPage === 633, 'page range');
+    for (let i = 1; i < parts.length; i++) assert(parts[i].fromPage >= parts[i - 1].toPage, 'parts out of order');
+  });
+
+  // Stubbed Gemini client (in-process, no network, no cost): proves what is sent and what is kept.
+  const { aiService } = await import('../src/services/ai.service');
+  const { ENV } = await import('../src/config/env');
+  const prompts: string[] = [];
+  let providerMode: 'ok' | 'fail' = 'ok';
+  const fakeGenAI = {
+    getGenerativeModel: () => ({
+      generateContent: async (prompt: string) => {
+        prompts.push(prompt);
+        if (providerMode === 'fail') throw Object.assign(new Error('You exceeded your current quota, please check your plan and billing details. key=AIzaSECRETSECRET0000'), { status: 429 });
+        const isCombine = prompt.includes('Combine these partial summaries');
+        const isQa = prompt.includes('Question:');
+        // Like a model that follows the prompt: restates the given text and cites its pages.
+        const cite = (s: string) => [...s.matchAll(/\[p\. (\d+)\] ([^[]{1,160})/g)].slice(0, 3).map((m) => `${m[2].trim().replace(/[.!?]*$/, '')} (p. ${m[1]}).`).join(' ');
+        const partials = [...prompt.matchAll(/\[Pages \d+-\d+\] ([^\n]+)/g)].map((m) => m[1]);
+        const text = isCombine
+          ? JSON.stringify({ quickOverview: partials[0], mainIdeas: partials.slice(0, 3), keyTakeaways: partials.slice(-1), importantConcepts: [{ title: 't', explanation: partials[0] }] })
+          : isQa ? 'Lanterns drift over the harbor (p. 1).'
+            : prompt.startsWith('Merge these') ? partials.join(' ') : cite(prompt.split('\n\n').slice(1).join(' '));
+        return { response: { text: () => text } };
+      }
+    })
+  };
+  const withFakeGemini = async (fn: () => Promise<void>) => {
+    const prevKey = ENV.GEMINI_API_KEY;
+    const prevClient = (aiService as any).genAI;
+    const prevInput = ENV.SUMMARY_INPUT;
+    (ENV as any).GEMINI_API_KEY = 'test-fake-key';
+    (ENV as any).SUMMARY_INPUT = 'text'; // the stub has no Files API: never upload a PDF anywhere from this suite
+    (aiService as any).genAI = fakeGenAI;
+    try { await fn(); } finally { (ENV as any).GEMINI_API_KEY = prevKey; (ENV as any).SUMMARY_INPUT = prevInput; (aiService as any).genAI = prevClient; providerMode = 'ok'; }
+  };
+
+  await runTest('CORE AI (stubbed Gemini): full-book summary prompts contain THIS book text; result tagged ai and cached for user+book', async () => {
+    await withFakeGemini(async () => {
+      prompts.length = 0;
+      const before = summaryWrites.length;
+      const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
+      const json: any = await res.json();
+      assert(res.status === 200, `Expected 200, got ${res.status} ${JSON.stringify(json).slice(0, 200)}`);
+      assert(json.data.source === 'ai' && /Lanterns drift/.test(json.data.quickOverview), `AI result must pass through: ${json.data.quickOverview}`);
+      assert(json.data.input === 'text' && json.data.grounding?.method === 'text' && json.data.grounding.citedPages.length >= 1, `grounding: ${JSON.stringify(json.data.grounding)}`);
+      const chunkPrompts = prompts.filter((p) => !p.includes('Combine these partial summaries'));
+      assert(chunkPrompts.length >= 1 && chunkPrompts.every((p) => p.length < SUMMARY_CHUNK_CHARS + 1000), 'bounded chunks expected');
+      assert(chunkPrompts.some((p) => p.includes('Lanterns drift')), 'book text not sent to the model');
+      assert(!prompts.some((p) => p.includes(SECRET_TEXT)), 'another book leaked into the prompt');
+      assert(prompts.some((p) => p.includes('Combine these partial summaries')), 'no combine (reduce) step');
+      const saved = summaryWrites.slice(before).filter((w) => w.summaryType === 'book');
+      assert(saved.length === 1 && saved[0].bookId === coreBookId && saved[0].userId === 'u-owner', `cache row: ${JSON.stringify(saved)}`);
+      assert(json.data.coverage && json.data.coverage.parts >= 1 && json.data.coverage.fromPage >= 1, `coverage: ${JSON.stringify(json.data.coverage)}`);
+    });
+  });
+
+  await runTest('CORE AI (stubbed Gemini): Q&A prompt has page-referenced passages of this book only; answer saved', async () => {
+    await withFakeGemini(async () => {
+      prompts.length = 0;
+      const before = chatWrites.length;
+      const res = await fetch(`${baseUrl}/api/ai/ask/${coreBookId}`, {
+        method: 'POST', headers: { ...auth('u-owner'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'What drifts over the harbor?' })
+      });
+      const json: any = await res.json();
+      assert(res.status === 200 && json.data.answer.includes('(p. 1)'), `answer: ${JSON.stringify(json).slice(0, 200)}`);
+      assert(prompts.length === 1 && /\[Page \d+\]/.test(prompts[0]) && prompts[0].includes('Lanterns drift'), 'page-referenced book passages expected');
+      assert(!prompts[0].includes(SECRET_TEXT), 'another book leaked into the Q&A prompt');
+      assert(chatWrites.length === before + 1 && chatWrites[chatWrites.length - 1].userId === 'u-owner', 'Q&A history row expected');
+    });
+  });
+
+  await runTest('CORE AI (stubbed Gemini): quota failure -> 429 AI_QUOTA_EXCEEDED, no key/provider text leaked, nothing cached', async () => {
+    await withFakeGemini(async () => {
+      providerMode = 'fail';
+      const before = summaryWrites.length;
+      const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
+      const text = await res.text();
+      assert(res.status === 429 && JSON.parse(text).error === 'AI_QUOTA_EXCEEDED', `Expected 429 AI_QUOTA_EXCEEDED, got ${res.status} ${text.slice(0, 120)}`);
+      assert(/quota/i.test(text) && !text.includes('AIza') && !text.includes('billing details'), `sanitized message expected: ${text}`);
+      assert(summaryWrites.length === before, 'a failed generation must not be cached');
+    });
+  });
+
+  // A long book through the real service (prisma rows stubbed, Gemini stubbed).
+  const bigBookId = 'book-big-633';
+  const bigPages = Array.from({ length: 633 }, (_, i) => ({ text: `Halaman ${i + 1}: ` + 'sejarah dunia yang disembunyikan '.repeat(70), pageNumber: i + 1 }));
+  const bigBook = { id: bigBookId, title: 'Buku Besar', author: 'A', isScanned: true, processingStatus: 'READY', chapters: [{ id: 'bc1', chapterNumber: 1, title: 'Pages 1–633', contentBlocks: bigPages }] };
+  const withBigBook = async (fn: () => Promise<void>) => {
+    const prevFind = prisma.book.findUnique;
+    const prevMany = (prisma as any).summary.findMany;
+    const prevFirst = prisma.summary.findFirst;
+    (prisma as any).book.findUnique = async (args: any) => (args?.where?.id === bigBookId ? bigBook : prevFind(args));
+    (prisma as any).summary.findMany = async ({ where }: any) => summaryWrites.filter((w) => w.bookId === where.bookId && w.summaryType === where.summaryType).map((w) => ({ content: w.content }));
+    (prisma as any).summary.findFirst = async () => null;
+    try { await fn(); } finally { (prisma as any).book.findUnique = prevFind; (prisma as any).summary.findMany = prevMany; (prisma as any).summary.findFirst = prevFirst; }
+  };
+
+  await runTest('SUMMARY (stubbed Gemini): a 633-page book is summarized from ALL its parts, merged hierarchically, parts stored', async () => {
+    await withBigBook(() => withFakeGemini(async () => {
+      prompts.length = 0;
+      const before = summaryWrites.length;
+      const r = await aiService.summarizeBook(bigBookId, 'u-owner', true);
+      const partPrompts = prompts.filter((p) => p.startsWith('Summarize part '));
+      const expected = chunkPagesForSummary(bigPages).length;
+      assert(partPrompts.length === expected && expected > SUMMARY_REDUCE_GROUP, `${partPrompts.length} part prompts, expected ${expected}`);
+      for (const n of [1, 317, 633]) assert(partPrompts.some((p) => p.includes(`[p. ${n}] Halaman ${n}:`)), `page ${n} never sent`);
+      assert(prompts.some((p) => p.startsWith('Merge these consecutive section summaries')), 'no hierarchical merge step');
+      assert(r.source === 'ai' && r.coverage?.fromPage === 1 && r.coverage?.toPage === 633 && r.coverage?.pagesWithText === 633, JSON.stringify(r.coverage));
+      const stored = summaryWrites.slice(before).filter((w) => w.summaryType === 'book-part');
+      assert(stored.length === expected && stored.every((w) => w.bookId === bigBookId), `${stored.length} stored parts`);
+    }));
+  });
+
+  await runTest('SUMMARY (stubbed Gemini): regenerating reuses stored parts (no new part requests), only the combine runs again', async () => {
+    await withBigBook(() => withFakeGemini(async () => {
+      prompts.length = 0;
+      const r = await aiService.summarizeBook(bigBookId, 'u-owner', true);
+      assert(prompts.filter((p) => p.startsWith('Summarize part ')).length === 0, `parts re-requested: ${prompts.length}`);
+      assert(prompts.some((p) => p.includes('Combine these partial summaries')) && r.source === 'ai', 'combine step expected');
+    }));
+  });
+
+  await runTest('SUMMARY (stubbed Gemini): a per-minute rate limit is waited out and retried; the summary still completes', async () => {
+    await withFakeGemini(async () => {
+      let failed = 0;
+      const realGet = fakeGenAI.getGenerativeModel;
+      (fakeGenAI as any).getGenerativeModel = () => {
+        const m = realGet();
+        return { generateContent: async (prompt: string) => {
+          if (failed === 0) { failed++; throw Object.assign(new Error('Resource has been exhausted'), { status: 429, errorDetails: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '1s' }] }); }
+          return m.generateContent(prompt);
+        } };
+      };
+      try {
+        const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
+        const json: any = await res.json();
+        assert(res.status === 200 && json.data.source === 'ai' && failed === 1, `got ${res.status} ${JSON.stringify(json).slice(0, 160)}`);
+      } finally { (fakeGenAI as any).getGenerativeModel = realGet; }
+    });
+  });
+
+  await runTest('SUMMARY grounding (stubbed Gemini): a generic summary from title/author only is rejected (502, retried once), nothing saved', async () => {
+    await withFakeGemini(async () => {
+      const realGet = fakeGenAI.getGenerativeModel;
+      const generic = JSON.stringify({
+        quickOverview: 'This book presents a comprehensive examination of its core themes, connecting historical wisdom with modern understanding.',
+        mainIdeas: ['The author explores foundational principles that shape understanding (p. 1).', 'Key arguments are presented through detailed analysis and reflection (p. 1).'],
+        keyTakeaways: ['Small consistent reading habits yield profound intellectual compounding (p. 1).'],
+        importantConcepts: [{ title: 'Core Philosophy', explanation: 'The central thesis as articulated by the author (p. 1).' }]
+      });
+      const finals: string[] = [];
+      (fakeGenAI as any).getGenerativeModel = () => {
+        const m = realGet();
+        return { generateContent: async (prompt: string) => {
+          if (prompt.includes('Combine these partial summaries')) { finals.push(prompt); return { response: { text: () => generic } }; }
+          return m.generateContent(prompt);
+        } };
+      };
+      try {
+        const before = summaryWrites.filter((w) => w.summaryType === 'book').length;
+        const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
+        const json: any = await res.json();
+        assert(res.status === 502 && json.error === 'AI_UNGROUNDED_SUMMARY', `got ${res.status} ${JSON.stringify(json).slice(0, 200)}`);
+        assert(finals.length === 2 && /previous attempt was rejected/.test(finals[1]), `expected one retry with the reason, got ${finals.length}`);
+        assert(summaryWrites.filter((w) => w.summaryType === 'book').length === before, 'a rejected summary must not be saved');
+        assert(!/compounding/.test(JSON.stringify(json)), 'generic text must not reach the client');
+      } finally { (fakeGenAI as any).getGenerativeModel = realGet; }
+    });
+  });
+
+  await runTest('SUMMARY grounding: real sentences pass; the same sentences citing other pages fail; invalid pages are removed', async () => {
+    const { checkSummaryGrounding } = await import('../src/services/summary-grounding');
+    const topics = ['lighthouse keeper Arvid polishes brass lenses', 'fishermen mend herring nets beside smokehouses', 'glacier meltwater floods copper mines', 'orchard beekeepers harvest heather honey', 'astronomers chart comet Vellamo orbit', 'weavers dye indigo tapestries'];
+    const pageTexts = new Map<number, string>();
+    // Each page has its own names (like a real book), plus words shared by many pages.
+    const name = (n: number) => `${'bcdfgklmnprstvz'[n % 15]}${'aeiou'[n % 5]}${'bcdfgklmnprstvz'[Math.floor(n / 15) % 15]}${'aeiou'[Math.floor(n / 5) % 5]}ran`;
+    for (let n = 1; n <= 60; n++) pageTexts.set(n, `Halaman ${n} bercerita bahwa ${name(n)} dan ${name(n)}ika ${topics[n % topics.length]}.`);
+    const s = (n: number) => `${pageTexts.get(n)!.replace(/\.$/, '')} (p. ${n}).`;
+    // Cites pages from the start to the end of the book (a whole-book summary).
+    const good = { quickOverview: s(5), mainIdeas: [s(12), s(25), s(38)], keyTakeaways: [s(50)], importantConcepts: [{ title: 't', explanation: s(56) }] };
+    const opts = { pageTexts, totalPages: 60, title: 'Hai', author: 'dnbs' };
+    const ok = checkSummaryGrounding(good as any, opts);
+    assert(ok.ok && ok.report.supportedCitedSentences === ok.report.citedSentences, `good summary rejected: ${ok.reason}`);
+    const wrong = JSON.parse(JSON.stringify(good).replace(/\(p\. (\d+)\)/g, (_m, n) => `(p. ${Number(n) + 3})`));
+    const bad = checkSummaryGrounding(wrong, opts);
+    assert(!bad.ok && /cited statements/.test(bad.reason || ''), `wrong pages accepted: ${JSON.stringify(bad.report)}`);
+    const extra = checkSummaryGrounding({ ...good, mainIdeas: [...good.mainIdeas, `${pageTexts.get(16)} (p. 700).`] } as any, opts);
+    assert(extra.report.removedPages.includes(700) && !JSON.stringify(extra.summary).includes('700'), 'page 700 must be removed');
+    // Only the first pages: not a summary of the whole book.
+    const front = { quickOverview: s(10), mainIdeas: [s(11), s(12), s(13)], keyTakeaways: [s(14)], importantConcepts: [{ title: 't', explanation: s(15) }] };
+    const partial = checkSummaryGrounding(front as any, opts);
+    assert(!partial.ok && /whole book/.test(partial.reason || ''), `front-only summary accepted: ${partial.reason}`);
+  });
+
+  await runTest('SUMMARY grounding: partial OCR (20 of 633 pages) + PDF summary -> citations to pages without text are kept; cited OCR pages are checked', async () => {
+    const { checkSummaryGrounding } = await import('../src/services/summary-grounding');
+    const name = (n: number) => `${'bcdfgklmnprstvz'[n % 15]}${'aeiou'[n % 5]}${'bcdfgklmnprstvz'[Math.floor(n / 15) % 15]}${'aeiou'[Math.floor(n / 5) % 5]}ran`;
+    const pageTexts = new Map<number, string>();
+    for (let n = 1; n <= 20; n++) pageTexts.set(n, `Halaman ${n} menceritakan ${name(n)} yang membangun menara ${name(n)}ika.`);
+    const opts = { pageTexts, totalPages: 633, title: 'fs', author: 'adkdkjei' };
+    const fromOcr = (n: number) => `${pageTexts.get(n)!.replace(/\.$/, '')} (p. ${n}).`;
+    const summary = {
+      quickOverview: `${fromOcr(3)} Buku ini lalu membahas sejarah rahasia peradaban kuno (p. 212).`,
+      chapters: [
+        { title: 'Bab 1', summary: `${fromOcr(7)} ${fromOcr(9)}` },
+        { title: 'Bab 12', summary: 'Kisah Osiris dan lentera (pp. 112, 128).' },
+        { title: 'Penutup', summary: 'Penulis menutup dengan Ahriman (p. 600).' },
+      ],
+      importantConcepts: [{ title: 'Menara', explanation: fromOcr(12) }],
+      importantDetails: ['Angka 3500 tahun disebut (p. 212).'],
+      keyTakeaways: ['Sejarah ditulis ulang (p. 598).'],
+      conclusion: 'Buku berakhir dengan nama pena penulis (p. 632).',
+    };
+    const r = checkSummaryGrounding(summary as any, opts);
+    assert(r.ok, `rejected: ${r.reason} ${JSON.stringify(r.report)}`);
+    assert(r.report.method === 'partial-text' && r.report.removedPages.length === 0, JSON.stringify(r.report));
+    assert(r.report.citedPages.includes(600) && r.report.citedPages.includes(632) && JSON.stringify(r.summary).includes('(p. 600)'), 'citations beyond the OCR text must be kept');
+    assert(r.summary.chapters!.length === 3 && r.summary.conclusion!.includes('(p. 632)') && r.summary.importantDetails!.length === 1, 'new sections kept');
+    // The same summary claiming other OCR'd pages' content must fail the cited-statement check.
+    const shifted = JSON.parse(JSON.stringify(summary).replace(/\(p\. (3|7|9|12)\)/g, (_m: string, n: string) => `(p. ${Number(n) + 5})`));
+    const bad = checkSummaryGrounding(shifted, opts);
+    assert(!bad.ok && /cited statements/.test(bad.reason || ''), `mismatched OCR citations accepted: ${JSON.stringify(bad.report)}`);
+    // No chapter section and no legacy main ideas: incomplete.
+    const noChapters = checkSummaryGrounding({ ...summary, chapters: [] } as any, opts);
+    assert(!noChapters.ok && /incomplete/.test(noChapters.reason || ''), 'summary without chapters accepted');
+    // Seen with real Gemini (2026-11-26): details and takeaways left empty -> rejected, so the one retry fills them.
+    const noDetails = checkSummaryGrounding({ ...summary, importantDetails: [], keyTakeaways: [] } as any, opts);
+    assert(!noDetails.ok && /importantDetails, keyTakeaways are empty/.test(noDetails.reason || ''), `empty sections accepted: ${noDetails.reason}`);
+  });
+
+  await runTest('SUMMARY display text: six sections for the new shape, legacy layout unchanged; speech text drops page citations', async () => {
+    const { summaryDisplayText, speechTextOf } = await import('../src/services/narration.service');
+    const t = summaryDisplayText({ quickOverview: 'Overview (p. 1).', chapters: [{ title: 'Bab 1', summary: 'Isi bab (pp. 2, 3).' }], importantConcepts: [{ title: 'K', explanation: 'E (p. 4).' }], importantDetails: ['D (p. 5).'], keyTakeaways: ['T (p. 6).'], conclusion: 'C (p. 7).' })!;
+    const expected = 'Book overview\nOverview (p. 1).\n\nChapter-by-chapter summary\n• Bab 1: Isi bab (pp. 2, 3).\n\nKey concepts\n• K: E (p. 4).\n\nImportant details and examples\n• D (p. 5).\n\nKey takeaways\n• T (p. 6).\n\nConclusion\nC (p. 7).';
+    assert(t === expected, JSON.stringify(t));
+    const spoken = speechTextOf(t);
+    assert(!/\(pp?\./.test(spoken) && spoken.includes('Isi bab.') && spoken.includes('Overview.'), JSON.stringify(spoken));
+  });
+
+  await runTest('SUMMARY (stubbed, slow Gemini): long job answers 202 with progress, keeps running, a later request gets the result', async () => {
+    await withBigBook(() => withFakeGemini(async () => {
+      const realGet = fakeGenAI.getGenerativeModel;
+      (fakeGenAI as any).getGenerativeModel = () => {
+        const m = realGet();
+        return { generateContent: async (prompt: string) => { await new Promise((r) => setTimeout(r, 30)); return m.generateContent(prompt); } };
+      };
+      try {
+        const first = await aiService.requestBookSummary(bigBookId, 'u-owner', true, 10);
+        assert(first.state === 'running' && (first as any).progress.phase !== undefined, JSON.stringify(first));
+        const joined = await aiService.requestBookSummary(bigBookId, 'u-owner', false, 10);
+        assert(joined.state === 'running', 'second request must join the running job');
+        let done: any = null;
+        for (let i = 0; i < 200 && !done; i++) {
+          const r = await aiService.requestBookSummary(bigBookId, 'u-owner', false, 50);
+          if (r.state === 'done') done = r.summary;
+        }
+        assert(done && done.source === 'ai' && done.coverage.toPage === 633, 'result not delivered');
+      } finally { (fakeGenAI as any).getGenerativeModel = realGet; }
+    }));
+  });
+
+  // ---- Summary jobs (summary_jobs table, stubbed in memory) ----
+  const jobsOf = (bookId: string) => SUMMARY_JOBS.filter((j) => j.bookId === bookId).sort((a, b) => a.startedAt - b.startedAt);
+
+  await runTest('SUMMARY JOB: lifecycle is persisted stage by stage; COMPLETED links the saved summary; status endpoint hides diagnostics', async () => {
+    await withFakeGemini(async () => {
+      const n0 = jobsOf(coreBookId).length;
+      const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
+      assert(res.status === 200, `got ${res.status}`);
+      const jobs = jobsOf(coreBookId);
+      assert(jobs.length === n0 + 1, `expected exactly one new job, got ${jobs.length - n0}`);
+      const job = jobs[jobs.length - 1];
+      const stages = (job.diagnostics?.stages || []).map((x: any) => x.stage);
+      assert(job.status === 'COMPLETED' && job.activeKey === null && job.finishedAt, JSON.stringify(job).slice(0, 200));
+      for (const st of ['QUEUED', 'ANALYZING_CONTENT', 'GENERATING_SUMMARY', 'VALIDATING_SUMMARY', 'SAVING_SUMMARY']) assert(stages.includes(st), `stage ${st} missing: ${stages}`);
+      assert(/^sum-\d+$/.test(job.summaryId || ''), `summaryId not linked: ${job.summaryId}`);
+      const st = await fetch(`${baseUrl}/api/ai/summary/book/${coreBookId}`, { headers: auth('u-owner') });
+      const body: any = await st.json();
+      assert(st.status === 200 && body.data.job.status === 'COMPLETED' && body.data.job.id === job.id, JSON.stringify(body).slice(0, 200));
+      assert(!('diagnostics' in body.data.job) && !JSON.stringify(body).includes('stages'), 'diagnostics must stay on the server');
+    });
+  });
+
+  await runTest('SUMMARY JOB isolation: another user cannot read the summary/job status of a private book', async () => {
+    const other = await fetch(`${baseUrl}/api/ai/summary/book/${coreBookId}`, { headers: auth('u-other') });
+    const text = await other.text();
+    assert(other.status === 403 || other.status === 404, `expected 403/404, got ${other.status}`);
+    assert(!text.includes('COMPLETED') && !text.includes('job-'), 'job data leaked');
+    const anon = await fetch(`${baseUrl}/api/ai/summary/book/${coreBookId}`);
+    assert(anon.status === 401 || anon.status === 403 || anon.status === 404, `anonymous got ${anon.status}`);
+  });
+
+  await runTest('SUMMARY JOB: daily quota (429) -> one request only (no retry), job FAILED with code + safe diagnostics, nothing saved', async () => {
+    await withFakeGemini(async () => {
+      providerMode = 'fail';
+      prompts.length = 0;
+      const saved0 = summaryWrites.filter((w) => w.summaryType === 'book').length;
+      const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
+      const json: any = await res.json();
+      assert(res.status === 429 && json.error === 'AI_QUOTA_EXCEEDED', `got ${res.status} ${json.error}`);
+      assert(prompts.length === 1, `quota must not be retried: ${prompts.length} requests`);
+      const job = jobsOf(coreBookId).pop();
+      assert(job.status === 'FAILED' && job.errorCode === 'AI_QUOTA_EXCEEDED' && job.activeKey === null, JSON.stringify(job).slice(0, 200));
+      assert(job.diagnostics?.error?.httpStatus === 429 && job.diagnostics?.failedDuring === 'ANALYZING_CONTENT', JSON.stringify(job.diagnostics?.error));
+      assert(!JSON.stringify(job).includes('AIzaSECRET'), 'API key in diagnostics');
+      assert(summaryWrites.filter((w) => w.summaryType === 'book').length === saved0, 'nothing may be saved');
+      const st: any = await (await fetch(`${baseUrl}/api/ai/summary/book/${coreBookId}`, { headers: auth('u-owner') })).json();
+      assert(st.data.job.status === 'FAILED' && st.data.job.errorCode === 'AI_QUOTA_EXCEEDED' && /quota/i.test(st.data.job.errorMessage), JSON.stringify(st.data.job));
+    });
+  });
+
+  await runTest('SUMMARY JOB: retry after a failure starts a NEW job and completes; the FAILED record is kept', async () => {
+    await withFakeGemini(async () => {
+      const failed = jobsOf(coreBookId).pop();
+      const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
+      assert(res.status === 200, `retry got ${res.status}`);
+      const latest = jobsOf(coreBookId).pop();
+      assert(latest.id !== failed.id && latest.status === 'COMPLETED', 'retry must be a new completed job');
+      assert(SUMMARY_JOBS.find((j) => j.id === failed.id).status === 'FAILED', 'failed record changed');
+    });
+  });
+
+  await runTest('SUMMARY JOB: 503 overloaded is retried (4 requests), then FAILED AI_OVERLOADED (not "unavailable"), nothing saved', async () => {
+    await withFakeGemini(async () => {
+      const realGet = fakeGenAI.getGenerativeModel;
+      let calls = 0;
+      (fakeGenAI as any).getGenerativeModel = () => ({ generateContent: async () => {
+        calls++;
+        throw Object.assign(new Error('[503 Service Unavailable] The model is overloaded. Please try again later.'), { status: 503, errorDetails: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '0s' }] });
+      } });
+      try {
+        const saved0 = summaryWrites.filter((w) => w.summaryType === 'book').length;
+        const res = await fetch(`${baseUrl}/api/ai/summarize/book/${coreBookId}?refresh=true`, { method: 'POST', headers: auth('u-owner') });
+        const json: any = await res.json();
+        assert(res.status === 503 && json.error === 'AI_OVERLOADED' && /overloaded/i.test(json.message), `got ${res.status} ${JSON.stringify(json)}`);
+        assert(calls === 4, `expected 1 + 3 retries, got ${calls}`);
+        const job = jobsOf(coreBookId).pop();
+        assert(job.status === 'FAILED' && job.errorCode === 'AI_OVERLOADED' && job.diagnostics.error.httpStatus === 503, JSON.stringify(job.diagnostics?.error));
+        assert((job.diagnostics.notes || []).filter((n: string) => /retry/.test(n)).length === 3, 'retries not recorded');
+        assert(summaryWrites.filter((w) => w.summaryType === 'book').length === saved0, 'nothing may be saved');
+      } finally { (fakeGenAI as any).getGenerativeModel = realGet; }
+    });
+  });
+
+  await runTest('SUMMARY JOB idempotency: concurrent requests for one book share ONE job row', async () => {
+    await withBigBook(() => withFakeGemini(async () => {
+      const realGet = fakeGenAI.getGenerativeModel;
+      (fakeGenAI as any).getGenerativeModel = () => {
+        const m = realGet();
+        return { generateContent: async (prompt: string) => { await new Promise((r) => setTimeout(r, 20)); return m.generateContent(prompt); } };
+      };
+      try {
+        const n0 = jobsOf(bigBookId).length;
+        const [a, b, c] = await Promise.all([
+          aiService.requestBookSummary(bigBookId, 'u-owner', true, 10),
+          aiService.requestBookSummary(bigBookId, 'u-owner', true, 10),
+          aiService.requestBookSummary(bigBookId, 'u-owner', true, 10),
+        ]);
+        assert(a.state === 'running' && b.state === 'running' && c.state === 'running', 'all should be running');
+        assert(jobsOf(bigBookId).length === n0 + 1, `expected one new job row, got ${jobsOf(bigBookId).length - n0}`);
+        assert(SUMMARY_JOBS.filter((j) => j.activeKey === bigBookId).length === 1, 'more than one active job');
+        let done = false;
+        for (let i = 0; i < 300 && !done; i++) { await new Promise((r) => setTimeout(r, 50)); done = jobsOf(bigBookId).pop().status === 'COMPLETED'; }
+        assert(done, 'job did not complete');
+        await aiService.requestBookSummary(bigBookId, 'u-owner', false, 10); // collect the outcome
+      } finally { (fakeGenAI as any).getGenerativeModel = realGet; }
+    }));
+  });
+
+  await runTest('SUMMARY JOB: after a backend restart, a job left active is marked FAILED (JOB_INTERRUPTED), not "running" forever', async () => {
+    SUMMARY_JOBS.push({ id: 'job-stale', bookId: 'b-private', activeKey: 'b-private', status: 'GENERATING_SUMMARY', startedAt: new Date(0), diagnostics: { stages: [] }, geminiFile: null });
+    const n = await aiService.recoverInterruptedSummaryJobs();
+    const j = SUMMARY_JOBS.find((x) => x.id === 'job-stale');
+    assert(n >= 1 && j.status === 'FAILED' && j.errorCode === 'JOB_INTERRUPTED' && j.activeKey === null, JSON.stringify(j));
+    assert(j.diagnostics.interruptedDuring === 'GENERATING_SUMMARY', 'interrupted stage not recorded');
   });
 
   await runTest('CORE extraction: image-only PDF -> saved as scanned (FAILED, isScanned) with honest OCR message', async () => {
@@ -897,9 +1430,10 @@ async function main() {
     assert(!text.includes('PRIVATE-CONTENT-MARKER'), 'Private content leaked in response');
   });
 
-  await runTest('F-07 owner can still read their private book summary (control)', async () => {
+  await runTest('F-07 owner passes the access check for their private book summary (control)', async () => {
+    // Access is checked before AI configuration: the owner reaches the AI layer (503 without a key), never 403/404.
     const res = await fetch(`${baseUrl}/api/ai/summarize/book/b-private`, { method: 'POST', headers: auth('u-owner') });
-    assert(res.status === 200, `Expected 200, got ${res.status}`);
+    assert(res.status === 503, `Expected 503 (past the access check), got ${res.status}`);
   });
 
   await runTest('F-07 audio for a chapter that belongs to a different book returns 404', async () => {

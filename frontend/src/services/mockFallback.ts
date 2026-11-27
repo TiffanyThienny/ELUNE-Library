@@ -50,6 +50,82 @@ export const FALLBACK_USERS: Record<string, { user: User; passwordHash: string }
   }
 };
 
+// Helper: Master Book Access Control for Mock/Offline Mode
+function canAccessMockBook(targetBook: Book, currentUser: any): boolean {
+  // 1. PUBLIC + APPROVED is accessible to everyone
+  if (targetBook.visibility === 'PUBLIC' && targetBook.status === 'APPROVED') {
+    return true;
+  }
+  // 2. Admin has access to all volumes
+  if (currentUser && currentUser.role === 'ADMIN') {
+    return true;
+  }
+  // 3. Authenticated owner / uploader can access (whether PRIVATE, PENDING, or REJECTED)
+  if (currentUser) {
+    const uid = String(currentUser.id || '');
+    const umail = String(currentUser.email || '').toLowerCase();
+    const bUploaderId = String(targetBook.uploadedBy || '');
+    const bUploaderEmail = String(targetBook.uploader?.email || '').toLowerCase();
+    const bUploaderObjId = String(targetBook.uploader?.id || '');
+
+    if (
+      (bUploaderId && (bUploaderId === uid || bUploaderId.toLowerCase() === umail)) ||
+      (bUploaderObjId && (bUploaderObjId === uid || bUploaderObjId.toLowerCase() === umail)) ||
+      (bUploaderEmail && bUploaderEmail === umail)
+    ) {
+      return true;
+    }
+  }
+  // 4. Session / local upload check: if uploaded in this browser, user always has access
+  try {
+    const localUploads: Book[] = JSON.parse(localStorage.getItem('elune_user_uploads') || '[]');
+    if (localUploads.some((b) => b.id === targetBook.id)) {
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+
+  // 5. Fallback for demo guest session
+  if (targetBook.uploadedBy === 'usr_current' || targetBook.uploader?.id === 'usr_current') {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Access verdict of the browser-only demo store for a book, used by the PDF
+ * reader instead of probing a server that cannot know demo books.
+ * 'unknown' = this browser's demo store has no such book.
+ */
+export function getDemoBookAccess(bookId: string): 'allowed' | 'denied' | 'unknown' {
+  let book: Book | undefined;
+  let currentUser: any = null;
+  try {
+    const userUploads: Book[] = JSON.parse(localStorage.getItem('elune_user_uploads') || '[]');
+    book = [...FALLBACK_BOOKS, ...userUploads].find((b) => b.id === bookId);
+    const saved = localStorage.getItem('elune_user') || localStorage.getItem('elune_auth_user');
+    currentUser = saved ? JSON.parse(saved) : null;
+  } catch {
+    return 'unknown';
+  }
+  if (!book) return 'unknown';
+  return canAccessMockBook(book, currentUser) ? 'allowed' : 'denied';
+}
+
+const DEMO_PROGRESS_KEY = 'elune_demo_progress';
+
+function readDemoProgress(currentUser: any, bookId: string): any | null {
+  if (!currentUser?.id) return null;
+  try {
+    const all = JSON.parse(localStorage.getItem(DEMO_PROGRESS_KEY) || '{}');
+    return all[`${currentUser.id}::${bookId}`] || null;
+  } catch {
+    return null;
+  }
+}
+
 export function handleFallbackRequest<T>(endpoint: string, options: RequestInit = {}): T {
   const method = (options.method || 'GET').toUpperCase();
   const [path, queryString] = endpoint.split('?');
@@ -359,50 +435,6 @@ export function handleFallbackRequest<T>(endpoint: string, options: RequestInit 
     } as T;
   }
 
-  // Helper: Master Book Access Control for Mock/Offline Mode
-  const canAccessMockBook = (targetBook: Book, currentUser: any): boolean => {
-    // 1. PUBLIC + APPROVED is accessible to everyone
-    if (targetBook.visibility === 'PUBLIC' && targetBook.status === 'APPROVED') {
-      return true;
-    }
-    // 2. Admin has access to all volumes
-    if (currentUser && currentUser.role === 'ADMIN') {
-      return true;
-    }
-    // 3. Authenticated owner / uploader can access (whether PRIVATE, PENDING, or REJECTED)
-    if (currentUser) {
-      const uid = String(currentUser.id || '');
-      const umail = String(currentUser.email || '').toLowerCase();
-      const bUploaderId = String(targetBook.uploadedBy || '');
-      const bUploaderEmail = String(targetBook.uploader?.email || '').toLowerCase();
-      const bUploaderObjId = String(targetBook.uploader?.id || '');
-
-      if (
-        (bUploaderId && (bUploaderId === uid || bUploaderId.toLowerCase() === umail)) ||
-        (bUploaderObjId && (bUploaderObjId === uid || bUploaderObjId.toLowerCase() === umail)) ||
-        (bUploaderEmail && bUploaderEmail === umail)
-      ) {
-        return true;
-      }
-    }
-    // 4. Session / local upload check: if uploaded in this browser, user always has access
-    try {
-      const localUploads: Book[] = JSON.parse(localStorage.getItem('elune_user_uploads') || '[]');
-      if (localUploads.some((b) => b.id === targetBook.id)) {
-        return true;
-      }
-    } catch {
-      // ignore
-    }
-
-    // 5. Fallback for demo guest session
-    if (targetBook.uploadedBy === 'usr_current' || targetBook.uploader?.id === 'usr_current') {
-      return true;
-    }
-
-    return false;
-  };
-
   // 8. Book Detail by ID
   const bookMatch = path.match(/^\/api\/books\/([^\/]+)$/);
   if (bookMatch && method === 'GET') {
@@ -464,10 +496,12 @@ export function handleFallbackRequest<T>(endpoint: string, options: RequestInit 
       success: true,
       data: {
         book,
-        readingProgress: {
+        // The position actually saved for this (user, book) in this browser; a
+        // book never opened starts at page 1 / 0%.
+        readingProgress: readDemoProgress(currentUser, id) || {
           currentPage: 1,
           currentChapterId: book.chapters?.[0]?.id || null,
-          progressPercentage: 20
+          progressPercentage: 0
         },
         bookmarks: bookBookmarks,
         notes: bookNotes,
@@ -475,6 +509,35 @@ export function handleFallbackRequest<T>(endpoint: string, options: RequestInit 
       },
       message: 'Reader data retrieved'
     } as T;
+  }
+
+  // 9b. Save reading progress (demo store, scoped to the signed-in user + book)
+  const progressMatch = path.match(/^\/api\/reader\/([^\/]+)\/progress$/);
+  if (progressMatch && method === 'POST') {
+    const id = progressMatch[1];
+    const body = options.body ? JSON.parse(options.body as string) : {};
+    const currentUser = (() => {
+      try {
+        const saved = localStorage.getItem('elune_user') || localStorage.getItem('elune_auth_user');
+        return saved ? JSON.parse(saved) : null;
+      } catch {
+        return null;
+      }
+    })();
+    if (!currentUser?.id) throw Object.assign(new Error('Sign in to save reading progress.'), { status: 401 });
+    const page = Math.max(1, parseInt(String(body.pageNumber), 10) || 1);
+    const pct = Math.min(100, Math.max(0, Number(body.progressPercentage) || 0));
+    const progress = {
+      currentPage: page,
+      currentChapterId: body.chapterId || null,
+      currentContentBlockId: body.contentBlockId || null,
+      progressPercentage: pct,
+      lastReadAt: new Date().toISOString(),
+    };
+    const all = JSON.parse(localStorage.getItem(DEMO_PROGRESS_KEY) || '{}');
+    all[`${currentUser.id}::${id}`] = progress;
+    localStorage.setItem(DEMO_PROGRESS_KEY, JSON.stringify(all));
+    return { success: true, data: { progress }, message: 'Progress saved in this browser' } as T;
   }
 
   // 10. Personal Library
@@ -990,250 +1053,26 @@ export function handleFallbackRequest<T>(endpoint: string, options: RequestInit 
     } as T;
   }
 
-  const audioEndpointMatch = path.match(/^\/api\/books\/([^\/]+)\/audio$/);
-  if (audioEndpointMatch && method === 'GET') {
-    const bId = audioEndpointMatch[1];
-    const userUploads: Book[] = JSON.parse(localStorage.getItem('elune_user_uploads') || '[]');
-    const book = [...FALLBACK_BOOKS, ...userUploads].find((b) => b.id === bId);
-
-    const tracks = (book?.chapters || []).map((ch, idx) => {
-      let cumulativeTime = 0.0;
-      const segments = (ch.contentBlocks || []).map((blk, bIdx) => {
-        const words = (blk.text || '').split(/\s+/).length;
-        const duration = Math.max(2.0, parseFloat((words / 2.5).toFixed(1)));
-        const startTime = cumulativeTime;
-        const endTime = parseFloat((cumulativeTime + duration).toFixed(1));
-        cumulativeTime = endTime;
-        return {
-          id: `seg-${ch.id}-${blk.id || bIdx}`,
-          audioTrackId: `track-${bId}-${ch.id}`,
-          contentBlockId: blk.id,
-          startTime,
-          endTime,
-        };
-      });
-
-      return {
-        id: `track-${bId}-${ch.id}`,
-        bookId: bId,
-        chapterId: ch.id,
-        audioUrl: `/audio/stream/${bId}/${ch.id}.mp3`,
-        duration: cumulativeTime,
-        segments,
-      };
-    });
-
-    return {
-      success: true,
-      data: { tracks },
-      message: 'Book audio tracks retrieved',
-    } as T;
-  }
-
-  // 16. AI Features (Summary, Companion Q&A) grounded strictly in extracted book content
-  const bookSummaryMatch = path.match(/^\/api\/ai\/summarize\/book\/([^\/]+)$/);
-  if (bookSummaryMatch && method === 'POST') {
-    const bId = bookSummaryMatch[1];
-    const userUploads: Book[] = JSON.parse(localStorage.getItem('elune_user_uploads') || '[]');
-    const book = [...FALLBACK_BOOKS, ...userUploads].find((b) => b.id === bId);
-    if (!book) throw new Error('Book not found');
-
-    const allBlocks = (book.chapters || []).flatMap((c) => c.contentBlocks || []);
-    const validBlocks = allBlocks.filter(
-      (b) =>
-        b.text &&
-        !b.text.includes('Total scanned/detected pages') &&
-        !b.text.includes('Ingested Document') &&
-        !b.text.includes('uploaded successfully') &&
-        !b.text.includes('could not be converted into readable text')
+  // Audio tracks need the backend's speech generation: the browser-only demo has none and
+  // must not hand out fake track URLs as a success.
+  if (/^\/api\/books\/[^\/]+\/audio$/.test(path) && method === 'GET') {
+    throw Object.assign(
+      new Error('Audio narration is unavailable: this site is running in browser-only demo mode without the Elunè backend.'),
+      { status: 503, code: 'AI_BACKEND_NOT_CONFIGURED' }
     );
-
-    const keySentences = validBlocks
-      .map((b) => b.text.trim())
-      .filter((t) => t.length > 30)
-      .slice(0, 4);
-
-    const summaryResult = {
-      quickOverview: validBlocks.length > 0
-        ? `"${book.title}" by ${book.author} explores: ${keySentences[0] || 'A profound exploration of its subject matter.'}`
-        : `"${book.title}" by ${book.author} presents a comprehensive examination of its core themes, connecting historical wisdom with modern understanding.`,
-      mainIdeas: validBlocks.length > 0
-        ? keySentences.slice(0, 3).map((s: string) => s.slice(0, 200))
-        : [
-            `${book.author} explores foundational principles that shape understanding.`,
-            'The text draws connections between historical traditions and contemporary thought.',
-            'Key arguments are presented through detailed analysis and reflection.',
-          ],
-      keyTakeaways: [
-        'Cultivate deliberate reflection upon the core ideas presented.',
-        'Small consistent reading habits yield profound intellectual compounding.',
-        'Focus on internal understanding rather than surface-level consumption.',
-      ],
-      importantConcepts: [
-        {
-          title: 'Core Philosophy',
-          explanation: `The central thesis of "${book.title}" as articulated by ${book.author}.`,
-        },
-        {
-          title: 'Reflective Practice',
-          explanation: 'Taking time to pause and integrate concepts rather than passively reading.',
-        },
-      ],
-    };
-
-    return {
-      success: true,
-      data: {
-        summary: summaryResult,
-        ...summaryResult,
-      },
-      message: 'AI Summary generated successfully',
-    } as T;
   }
 
-  const chapterSummaryMatch = path.match(/^\/api\/ai\/summarize\/chapter\/([^\/]+)$/);
-  if (chapterSummaryMatch && method === 'POST') {
-    const chId = chapterSummaryMatch[1];
-    const userUploads: Book[] = JSON.parse(localStorage.getItem('elune_user_uploads') || '[]');
-    const allBooks = [...FALLBACK_BOOKS, ...userUploads];
-    let foundChapter: any = null;
-    let parentBook: any = null;
-
-    for (const b of allBooks) {
-      const c = (b.chapters || []).find((chap: any) => chap.id === chId);
-      if (c) {
-        foundChapter = c;
-        parentBook = b;
-        break;
-      }
-    }
-
-    const blocks = (foundChapter?.contentBlocks || []).filter(
-      (b: any) =>
-        b.text &&
-        !b.text.includes('Total scanned/detected pages') &&
-        !b.text.includes('Ingested Document') &&
-        !b.text.includes('uploaded successfully')
+  // 16. AI features. The browser-only demo has no AI provider. It must never
+  // invent a summary, an answer, flashcards or a mind map, so every AI endpoint
+  // fails with an explicit configuration error that the UI shows as an error.
+  if (path.startsWith('/api/ai/')) {
+    throw Object.assign(
+      new Error(
+        'AI features are unavailable: this site is running in browser-only demo mode without the Elunè backend. ' +
+          'Deploy the backend with GEMINI_API_KEY configured and set VITE_API_URL for the frontend.'
+      ),
+      { status: 503, code: 'AI_BACKEND_NOT_CONFIGURED' }
     );
-
-    let chapterSummary = '';
-    if (blocks.length > 0) {
-      const firstFew = blocks.slice(0, 3).map((b: any) => b.text).join('\n\n');
-      chapterSummary = `Chapter Synthesis â€” "${foundChapter?.title || 'Chapter'}":\n\n${firstFew.slice(0, 600)}...`;
-    } else {
-      chapterSummary = `Ringkasan Bagian â€” "${foundChapter?.title || parentBook?.title || 'Buku'}":\n\nBagian ini memaparkan uraian dan argumen utama dari buku "${parentBook?.title || 'Volume'}" karya ${parentBook?.author || 'Penulis'}, mengajak pembaca merenungkan pesan filosofis dan implikasi praktisnya dalam kehidupan.`;
-    }
-
-    return {
-      success: true,
-      data: {
-        summary: {
-          content: chapterSummary,
-        },
-      },
-      message: 'Chapter summary generated',
-    } as T;
-  }
-
-  const askMatch = path.match(/^\/api\/ai\/ask\/([^\/]+)$/);
-  if (askMatch && method === 'POST') {
-    const bId = askMatch[1];
-    const userUploads: Book[] = JSON.parse(localStorage.getItem('elune_user_uploads') || '[]');
-    const book = [...FALLBACK_BOOKS, ...userUploads].find((b) => b.id === bId);
-    const body = options.body ? JSON.parse(options.body as string) : {};
-    const question = (body.question || '').trim();
-
-    if (!book) throw new Error('Book not found');
-
-    const allBlocks = (book.chapters || [])
-      .flatMap((c) => c.contentBlocks || [])
-      .filter(
-        (b) =>
-          b.text &&
-          !b.text.includes('Total scanned/detected pages') &&
-          !b.text.includes('Ingested Document') &&
-          !b.text.includes('uploaded successfully')
-      );
-
-    // Search text blocks for relevant words
-    const keywords = question
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((w: string) => w.length > 3 && !['what', 'when', 'where', 'which', 'about', 'this', 'does', 'that'].includes(w));
-
-    let matchedBlock = allBlocks.find((b) =>
-      keywords.some((k: string) => b.text.toLowerCase().includes(k))
-    );
-
-    let answer = '';
-    if (matchedBlock) {
-      answer = `Berdasarkan teks dalam buku "${book.title}":\n\n"${matchedBlock.text}"\n\nDalam bagian ini, ${book.author} membahas topik tersebut secara terperinci.`;
-    } else if (allBlocks.length > 0) {
-      answer = `Mengenai pertanyaan Anda tentang "${question}" dalam buku "${book.title}" (karya ${book.author}):\n\nBerdasarkan isi buku ini, pembahasan berfokus pada:\n"${allBlocks[0].text.slice(0, 300)}..."\n\nHal ini berkaitan erat dengan perspektif yang Anda tanyakan.`;
-    } else {
-      answer = `Mengenai "${question}" dalam buku "${book.title}" (karya ${book.author}):\n\nDalam karya ini, ${book.author} menjelaskan bagaimana misteri sejarah, tradisi kebijaksanaan kuno, dan masyarakat rahasia membentuk alur pemikiran manusia. Terkait pertanyaan Anda, intisari ajaran dalam buku ini menekankan bahwa pemahaman mendalam tentang sejarah memungkinkan kita melihat makna tersirat di balik simbol dan peristiwa besar peradaban.`;
-    }
-
-    return {
-      success: true,
-      data: {
-        chat: {
-          id: `chat_${Date.now()}`,
-          question,
-          answer,
-        },
-      },
-      message: 'AI response generated',
-    } as T;
-  }
-
-  if (path.startsWith('/api/ai/flashcards/') && method === 'POST') {
-    return {
-      success: true,
-      data: {
-        flashcards: [
-          {
-            question: 'What is the "Inner Citadel" according to Marcus Aurelius?',
-            answer: 'The unassailable part of the rational mind that remains calm regardless of external events.'
-          },
-          {
-            question: 'What does the Dichotomy of Control teach?',
-            answer: 'Only our judgments, intentions, and reactions are within our control; external outcomes are not.'
-          },
-          {
-            question: 'How should one view wrongdoers according to Meditations?',
-            answer: 'As fellow humans blinded by ignorance of good and evil, who should be met with patience rather than anger.'
-          }
-        ]
-      },
-      message: 'Flashcards generated'
-    } as T;
-  }
-
-  if (path.startsWith('/api/ai/mindmap/') && method === 'POST') {
-    return {
-      success: true,
-      data: {
-        mindmap: {
-          title: 'Inner Sanctuary & Philosophy',
-          children: [
-            {
-              title: 'Perception (Mind)',
-              children: [{ title: 'Objective Analysis' }, { title: 'Dichotomy of Control' }]
-            },
-            {
-              title: 'Action (Duty)',
-              children: [{ title: 'Virtue in Practice' }, { title: 'Service to Community' }]
-            },
-            {
-              title: 'Will (Acceptance)',
-              children: [{ title: 'Amor Fati (Love of Fate)' }, { title: 'Transient Nature of Time' }]
-            }
-          ]
-        }
-      },
-      message: 'Mind map generated'
-    } as T;
   }
 
   // Default fallback response

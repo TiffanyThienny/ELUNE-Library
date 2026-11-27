@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { CoverImage } from '../components/CoverImage';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { Book, Summary } from '../types';
 import { bookService, libraryService, aiService, resolveAssetUrl } from '../services/api';
@@ -99,7 +100,7 @@ export const BookDetailPage: React.FC = () => {
     if (!book) return;
     setSummaryLoading(true);
     try {
-      const res = await aiService.summarizeBook(book.id);
+      const res = await aiService.summarizeBookComplete(book.id);
       if (res.success && res.data) {
         // The AI endpoint returns GeneratedSummary directly in res.data
         // It may be wrapped in { summary: ... } or directly as the object
@@ -155,19 +156,22 @@ export const BookDetailPage: React.FC = () => {
       <div className="bg-white border border-[#E8DFD3] rounded-3xl p-6 sm:p-10 shadow-xs flex flex-col md:flex-row gap-8 items-start">
         {/* Cover */}
         <div className="w-full sm:w-64 aspect-[3/4] shrink-0 rounded-2xl overflow-hidden bg-[#FAF7F2] border border-[#E8DFD3] shadow-xs">
-          {book.coverUrl ? (
-            <img src={resolveAssetUrl(book.coverUrl) || undefined} alt={book.title} className="w-full h-full object-cover" />
-          ) : (
-            <div className="w-full h-full bg-gradient-to-br from-[#EBDDC8] to-[#D9C8B4] p-6 flex flex-col justify-end text-[#2C2421]">
-              <span className="text-xs uppercase tracking-widest text-[#8C7355] font-bold">
-                {book.category?.name || 'Literary'}
-              </span>
-              <h2 className="font-serif-literata font-bold text-xl leading-snug mt-1">
-                {book.title}
-              </h2>
-              <p className="text-xs text-[#665A4F] mt-1 font-medium">{book.author}</p>
-            </div>
-          )}
+          <CoverImage
+            coverUrl={book.coverUrl}
+            alt={book.title}
+            className="w-full h-full object-cover"
+            fallback={
+              <div className="w-full h-full bg-gradient-to-br from-[#EBDDC8] to-[#D9C8B4] p-6 flex flex-col justify-end text-[#2C2421]">
+                <span className="text-xs uppercase tracking-widest text-[#8C7355] font-bold">
+                  {book.category?.name || 'Literary'}
+                </span>
+                <h2 className="font-serif-literata font-bold text-xl leading-snug mt-1">
+                  {book.title}
+                </h2>
+                <p className="text-xs text-[#665A4F] mt-1 font-medium">{book.author}</p>
+              </div>
+            }
+          />
         </div>
 
         {/* Info */}
@@ -205,7 +209,7 @@ export const BookDetailPage: React.FC = () => {
           <div className="flex flex-wrap gap-4 text-xs text-[#8C7355] border-y border-[#F2ECE1] py-3">
             <div>
               <span className="font-bold text-[#2C2421]">Category:</span>{' '}
-              {book.category?.name || 'General'}
+              {book.category?.name || 'Uncategorized'}
             </div>
             <div>
               <span className="font-bold text-[#2C2421]">Pages:</span> {book.totalPages}

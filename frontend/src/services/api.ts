@@ -17,6 +17,17 @@ const MOCK_FALLBACK_ENABLED =
 export const IS_DEMO_MOCK_MODE = MOCK_FALLBACK_ENABLED;
 
 /**
+ * False when a page served over HTTPS (e.g. Vercel) would have to call an
+ * http://localhost API: that is never this deployment's backend, only whatever
+ * happens to run on the visitor's own machine.
+ */
+export const isApiReachableFromPage = (): boolean => {
+  const isHttpsOrigin = typeof window !== 'undefined' && window.location.protocol === 'https:';
+  const isLocalApi = API_BASE_URL.startsWith('http://localhost') || API_BASE_URL.startsWith('http://127.0.0.1');
+  return !(isHttpsOrigin && isLocalApi);
+};
+
+/**
  * Resolve a possibly-relative asset path (e.g. "/uploads/book-123.pdf")
  * returned by the backend into an absolute URL against the API origin.
  * Already-absolute URLs (http/https/blob/data) are returned unchanged.
@@ -40,13 +51,10 @@ class ApiClient {
   }
 
   async request<T>(endpoint: string, options: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
-    const isHttpsOrigin = typeof window !== 'undefined' && window.location.protocol === 'https:';
-    const isLocalApi = API_BASE_URL.startsWith('http://localhost') || API_BASE_URL.startsWith('http://127.0.0.1');
-
-    // If running on HTTPS (e.g. Vercel) and API URL is HTTP localhost,
-    // browsers block this as Mixed Content / Private Network Access.
-    // Instead of letting fetch hang indefinitely, immediately use fallback:
-    if (isHttpsOrigin && isLocalApi && MOCK_FALLBACK_ENABLED) {
+    // If running on HTTPS (e.g. Vercel) and API URL is HTTP localhost, that
+    // "server" is at best an unrelated process on the visitor's machine.
+    // Use the demo store immediately instead of calling it:
+    if (!isApiReachableFromPage() && MOCK_FALLBACK_ENABLED) {
       return handleFallbackRequest<T>(endpoint, options);
     }
 
@@ -192,6 +200,22 @@ export const bookService = {
       `/api/books/upload-status/${encodeURIComponent(clientUploadId)}`
     ),
 
+  /** Small, access-checked status poll (used while a book is being processed, e.g. OCR). */
+  getProcessingStatus: (bookId: string) =>
+    api.get<{ success: boolean; data: { bookId: string; processingStatus: string; processingError: string | null } }>(
+      `/api/books/${encodeURIComponent(bookId)}/processing-status`
+    ),
+
+  /** Page-level OCR status (counts by status / source) for a book the user may read. */
+  getOcrStatus: (bookId: string) =>
+    api.get<{ success: boolean; data: { supported: boolean; processingStatus: string; processingError: string | null; totalPages: number; job: any } }>(
+      `/api/books/${encodeURIComponent(bookId)}/ocr`
+    ),
+
+  /** Start / resume OCR (owner or admin). Only pages without readable text are processed. */
+  startOcr: (bookId: string, range: { fromPage?: number; toPage?: number } = {}) =>
+    api.post<{ success: boolean; data: { ocr: any }; message: string }>(`/api/books/${encodeURIComponent(bookId)}/ocr`, range),
+
   getMyUploads: () =>
     api.get<{ success: boolean; data: { books: any[] } }>('/api/books/my-uploads'),
 };
@@ -309,25 +333,151 @@ export const audioService = {
     }>(`/api/audio/${bookId}/${chapterId}`),
 };
 
+/** Public status of a full-book summary job (GET /api/ai/summary/book/:id). */
+export interface SummaryJobStatus {
+  id: string;
+  status: 'QUEUED' | 'UPLOADING' | 'READING_PDF' | 'ANALYZING_CONTENT' | 'GENERATING_SUMMARY' | 'VALIDATING_SUMMARY' | 'SAVING_SUMMARY' | 'COMPLETED' | 'FAILED';
+  input: 'pdf' | 'text' | null;
+  model: string | null;
+  partsDone: number;
+  partsTotal: number;
+  partsReused: number;
+  errorCode: string | null;
+  errorMessage: string | null;
+  summaryId: string | null;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
 // AI Service
 export const aiService = {
+  // AI calls take far longer than ordinary requests (the default client timeout is
+  // 6 s): real Gemini answers need tens of seconds.
+  /** One request. A long book answers 202 { state: 'running', progress } while the server keeps working. */
   summarizeBook: (bookId: string, refresh = false) =>
-    api.post<{ success: boolean; data: any }>(`/api/ai/summarize/book/${bookId}${refresh ? '?refresh=true' : ''}`),
+    api.request<{ success: boolean; data: any }>(`/api/ai/summarize/book/${bookId}${refresh ? '?refresh=true' : ''}`, { method: 'POST', timeoutMs: 60000 }),
+
+  /** Saved AI summary (or null) and the latest summary job's status. Makes no AI request. */
+  getBookSummary: (bookId: string) =>
+    api.request<{ success: boolean; data: { summary: any | null; job: SummaryJobStatus | null } }>(`/api/ai/summary/book/${encodeURIComponent(bookId)}`, { method: 'GET', timeoutMs: 15000 }),
+
+  /**
+   * Polls the job status (GET, no AI request) until the job finishes. Resolves with the
+   * saved summary when it COMPLETED; rejects with the job's error code/message when it FAILED.
+   * The job runs on the server: stopping the poll (isCancelled) does not stop it.
+   */
+  waitForSummaryJob: async (
+    bookId: string,
+    onJob?: (job: SummaryJobStatus) => void,
+    isCancelled?: () => boolean,
+    sinceJobId?: string
+  ): Promise<{ success: boolean; data: any }> => {
+    let networkFailures = 0;
+    for (;;) {
+      if (isCancelled?.()) throw Object.assign(new Error('Cancelled.'), { code: 'CANCELLED' });
+      let res;
+      try {
+        res = await aiService.getBookSummary(bookId);
+        networkFailures = 0;
+      } catch (err: any) {
+        // A short backend hiccup is tolerated; a backend that stays away is reported.
+        if ((err?.code === 'NETWORK_ERROR' || err?.code === 'CLIENT_TIMEOUT') && ++networkFailures < 4) {
+          await new Promise((r) => setTimeout(r, 4000));
+          continue;
+        }
+        throw err;
+      }
+      // The latest job is the one this poll follows (sinceJobId only documents which one was started).
+      const job = res.data?.job;
+      void sinceJobId;
+      if (job) onJob?.(job);
+      if (!job || job.status === 'COMPLETED') {
+        if (res.data?.summary) return { success: true, data: res.data.summary };
+        throw Object.assign(new Error('The server reports no saved summary for this book.'), { code: 'SUMMARY_UNAVAILABLE' });
+      }
+      if (job.status === 'FAILED') {
+        throw Object.assign(new Error(job.errorMessage || 'The summary could not be generated.'), { code: job.errorCode || 'SUMMARY_FAILED' });
+      }
+      await new Promise((r) => setTimeout(r, 4000));
+    }
+  },
+
+  /** Starts (or joins) the server job, then follows it to the end. */
+  summarizeBookComplete: async (
+    bookId: string,
+    refresh = false,
+    onJob?: (job: SummaryJobStatus) => void,
+    isCancelled?: () => boolean
+  ): Promise<{ success: boolean; data: any }> => {
+    // The start request waits on the server (up to ~20 s) before answering 202. Meanwhile the
+    // status endpoint already shows the real stage, so it is polled alongside.
+    let pending = true;
+    const startedAt = Date.now() - 5000; // clock skew allowance: only jobs started by this request
+    const sidePoll = (async () => {
+      while (pending) {
+        await new Promise((r) => setTimeout(r, 2000));
+        if (!pending || isCancelled?.()) return;
+        try {
+          const st = await aiService.getBookSummary(bookId);
+          const job = st.data?.job;
+          if (pending && job && !['COMPLETED', 'FAILED'].includes(job.status) && new Date(job.startedAt).getTime() >= startedAt) onJob?.(job);
+        } catch { /* the start request reports its own errors */ }
+      }
+    })();
+    let res;
+    try {
+      res = await aiService.summarizeBook(bookId, refresh);
+    } finally {
+      pending = false;
+      void sidePoll;
+    }
+    if (res?.data?.state !== 'running') return res;
+    return aiService.waitForSummaryJob(bookId, onJob, isCancelled, res.data.jobId);
+  },
 
   summarizeChapter: (chapterId: string, refresh = false) =>
-    api.post<{ success: boolean; data: any }>(`/api/ai/summarize/chapter/${chapterId}${refresh ? '?refresh=true' : ''}`),
+    api.request<{ success: boolean; data: any }>(`/api/ai/summarize/chapter/${chapterId}${refresh ? '?refresh=true' : ''}`, { method: 'POST', timeoutMs: 180000 }),
 
   askQuestion: (bookId: string, question: string) =>
-    api.post<{ success: boolean; data: { chat: any } }>(`/api/ai/ask/${bookId}`, { question }),
+    api.request<{ success: boolean; data: { chat: any } }>(`/api/ai/ask/${bookId}`, { method: 'POST', body: JSON.stringify({ question }), timeoutMs: 120000 }),
 
   getFlashcards: (bookId: string) =>
-    api.post<{ success: boolean; data: { flashcards: any[] } }>(`/api/ai/flashcards/${bookId}`),
+    api.request<{ success: boolean; data: { flashcards: any[] } }>(`/api/ai/flashcards/${bookId}`, { method: 'POST', timeoutMs: 120000 }),
 
   getQuiz: (bookId: string) =>
-    api.post<{ success: boolean; data: { quizzes: any[] } }>(`/api/ai/quiz/${bookId}`),
+    api.request<{ success: boolean; data: { quizzes: any[] } }>(`/api/ai/quiz/${bookId}`, { method: 'POST', timeoutMs: 120000 }),
+
+  /** Generate (or reuse) the audio narration of the book's AI summary. */
+  narrateSummary: async (
+    bookId: string,
+    onProgress?: (done: number, total: number) => void,
+    isCancelled?: () => boolean
+  ): Promise<{ success: boolean; data: { audioUrl: string; durationSeconds: number; cached: boolean; voice: string; model: string; kind: string; summaryId?: string } }> => {
+    // A six-section summary is many TTS chunks (one Gemini speech request each). The server
+    // answers 202 with real chunk progress while it keeps synthesizing; asking again joins that work.
+    for (;;) {
+      const res = await api.request<{ success: boolean; data: any }>(`/api/ai/narration/book/${encodeURIComponent(bookId)}`, { method: 'POST', timeoutMs: 90000 });
+      if (res?.data?.state !== 'running') return res;
+      onProgress?.(res.data.chunksDone, res.data.chunksTotal);
+      await new Promise((r) => setTimeout(r, 4000));
+      if (isCancelled?.()) throw Object.assign(new Error('Cancelled.'), { code: 'CANCELLED' });
+    }
+  },
+
+  /** Download a generated narration with the user's token (an <audio> tag cannot send it). */
+  fetchNarrationAudio: async (audioUrl: string): Promise<Blob> => {
+    const token = localStorage.getItem('elune_token');
+    const res = await fetch(resolveAssetUrl(audioUrl)!, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}));
+      throw Object.assign(new Error(j.message || `Audio could not be loaded (HTTP ${res.status}).`), { status: res.status, code: j.error });
+    }
+    return res.blob();
+  },
 
   getMindMap: (bookId: string) =>
-    api.post<{ success: boolean; data: { mindmap: any } }>(`/api/ai/mindmap/${bookId}`),
+    api.request<{ success: boolean; data: { mindmap: any } }>(`/api/ai/mindmap/${bookId}`, { method: 'POST', timeoutMs: 120000 }),
 };
 
 // Admin Service
@@ -364,6 +514,15 @@ export const categoryService = {
 
   create: (name: string, description?: string) =>
     api.post<{ success: boolean; data: { category: any } }>('/api/categories', { name, description }),
+
+  update: (id: string, data: { name?: string; description?: string | null }) =>
+    api.put<{ success: boolean; data: { category: any } }>(`/api/categories/${encodeURIComponent(id)}`, data),
+
+  /** Delete; a category still used by books needs `reassignTo` (another category id). */
+  remove: (id: string, reassignTo?: string) =>
+    api.delete<{ success: boolean; data: { id: string; movedBooks: number } }>(
+      `/api/categories/${encodeURIComponent(id)}${reassignTo ? `?reassignTo=${encodeURIComponent(reassignTo)}` : ''}`
+    ),
 };
 
 // User Service

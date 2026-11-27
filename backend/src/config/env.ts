@@ -60,6 +60,38 @@ export const ENV = {
   FRONTEND_URL: process.env.FRONTEND_URL || 'https://elune-gis.vercel.app',
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
   GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+  /**
+   * TEST SEAM: alternative Gemini API origin. Honoured only outside production and
+   * only for http://localhost / 127.0.0.1 (a local stand-in server used by tests),
+   * so a misconfiguration can never send the API key to another host.
+   */
+  GEMINI_API_BASE: (() => {
+    const v = process.env.GEMINI_API_BASE || '';
+    const local = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(v);
+    return v && local && process.env.NODE_ENV !== 'production' ? v : 'https://generativelanguage.googleapis.com';
+  })(),
+  /**
+   * What the full-book summary sends to Gemini: 'auto' (default) = the original PDF
+   * (one request, up to 50 MB / 1000 pages), falling back to the stored page text
+   * (digital text layer or OCR, ~1 request per 60k characters); 'text' or 'pdf' force one input.
+   */
+  SUMMARY_INPUT: (['auto', 'text', 'pdf'].includes(process.env.SUMMARY_INPUT || '') ? process.env.SUMMARY_INPUT : 'auto') as 'auto' | 'text' | 'pdf',
+  /** Per-request timeout for Gemini calls (ms). */
+  GEMINI_TIMEOUT_MS: process.env.GEMINI_TIMEOUT_MS ? parseInt(process.env.GEMINI_TIMEOUT_MS, 10) : 60000,
+  /** Gemini speech model and prebuilt voice for generated summary narration. */
+  GEMINI_TTS_MODEL: process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts',
+  GEMINI_TTS_VOICE: process.env.GEMINI_TTS_VOICE || 'Kore',
+  /** OCR: 'tesseract' (default when installed) or 'windows' (Windows.Media.Ocr). */
+  OCR_ENGINE: process.env.OCR_ENGINE || '',
+  TESSERACT_PATH: process.env.TESSERACT_PATH || '',
+  /** Linux/macOS OCR page renderer (poppler-utils); found automatically in /usr/bin when unset. */
+  PDFTOPPM_PATH: process.env.PDFTOPPM_PATH || '',
+  /** Number of reverse-proxy hops in front of the API (1 on Render/Railway/Fly); 0 = none (local). */
+  TRUST_PROXY: Math.max(0, parseInt(process.env.TRUST_PROXY || '0', 10) || 0),
+  /** Tesseract language models, e.g. "ind+eng" (Indonesian + English). */
+  OCR_LANGUAGES: process.env.OCR_LANGUAGES || 'ind+eng',
+  OCR_MAX_ATTEMPTS: process.env.OCR_MAX_ATTEMPTS ? parseInt(process.env.OCR_MAX_ATTEMPTS, 10) : 3,
+  OCR_BATCH_PAGES: process.env.OCR_BATCH_PAGES ? parseInt(process.env.OCR_BATCH_PAGES, 10) : 10,
   UPLOAD_DIR: process.env.UPLOAD_DIR || path.resolve(__dirname, '../../uploads'),
   MAX_FILE_SIZE_MB: process.env.MAX_FILE_SIZE_MB ? parseInt(process.env.MAX_FILE_SIZE_MB, 10) : 50
 };

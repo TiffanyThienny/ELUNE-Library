@@ -65,6 +65,7 @@ model User {
   quizzes         Quiz[]
   audioTracks     AudioTrack[]
   reviews         BookUploadReview[] @relation("AdminReviews")
+  summaryJobs     SummaryJob[]
 
   @@index([email])
   @@index([role])
@@ -119,6 +120,8 @@ model Book {
   quizzes         Quiz[]
   audioTracks     AudioTrack[]
   reviews         BookUploadReview[]
+  pages           BookPage[]
+  summaryJobs     SummaryJob[]
 
   @@index([categoryId])
   @@index([uploadedBy])
@@ -368,4 +371,90 @@ model BookUploadReview {
   @@index([bookId])
   @@index([reviewerId])
   @@map("book_upload_reviews")
+}
+
+enum PageTextSource {
+  TEXT_LAYER
+  OCR
+}
+
+enum PageTextStatus {
+  PENDING // needs OCR (no readable text layer)
+  DONE    // readable text stored as content blocks
+  EMPTY   // processed, no readable text (blank or illegible page)
+  FAILED  // last OCR attempt failed; retried until attempts reach the limit
+}
+
+/// Per-page text status of a book's PDF. The text itself lives in content_blocks
+/// (one block per page, with its real pageNumber); this table records how each
+/// page got (or did not get) its text, so OCR runs only where needed, resumes
+/// after a restart and never processes a page twice.
+model BookPage {
+  id         String          @id @default(cuid())
+  bookId     String
+  pageNumber Int
+  source     PageTextSource?
+  status     PageTextStatus  @default(PENDING)
+  attempts   Int             @default(0)
+  textChars  Int             @default(0)
+  engine     String?
+  language   String?
+  error      String?         @db.Text
+  fileHash   String?
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  book       Book            @relation(fields: [bookId], references: [id], onDelete: Cascade)
+
+  @@unique([bookId, pageNumber])
+  @@index([bookId, status])
+  @@map("book_pages")
+}
+
+/// Lifecycle of a full-book AI summary job. Each value names work the backend is really doing.
+enum SummaryJobStatus {
+  QUEUED
+  UPLOADING          // original PDF -> Gemini Files API
+  READING_PDF        // waiting until Gemini has processed the uploaded file
+  ANALYZING_CONTENT  // text input: summarizing the book's page text part by part
+  GENERATING_SUMMARY // the request that writes the structured summary
+  VALIDATING_SUMMARY // grounding check against the book
+  SAVING_SUMMARY
+  COMPLETED
+  FAILED
+}
+
+/// One full-book summary run. Status lives in the database, so it survives page
+/// changes and is visible when the book is reopened; a backend restart marks a
+/// running job FAILED (JOB_INTERRUPTED) instead of leaving it "running" forever.
+model SummaryJob {
+  id           String           @id @default(cuid())
+  bookId       String
+  userId       String?
+  status       SummaryJobStatus @default(QUEUED)
+  /// = bookId while the job is active, NULL once it has finished: at most one active job per book.
+  activeKey    String?          @unique
+  input        String?          // 'pdf' | 'text' (what Gemini was given)
+  model        String?
+  partsDone    Int              @default(0)
+  partsTotal   Int              @default(0)
+  partsReused  Int              @default(0)
+  errorCode    String?
+  /// User-safe message (shown in the UI).
+  errorMessage String?          @db.Text
+  /// Server-only diagnostics: stage timings, HTTP status, provider status, redacted provider message.
+  diagnostics  Json?
+  /// Gemini Files API name while the PDF is uploaded (deleted after a crash on restart).
+  geminiFile   String?
+  /// The summaries row this job produced.
+  summaryId    String?
+  startedAt    DateTime         @default(now())
+  finishedAt   DateTime?
+  updatedAt    DateTime         @updatedAt
+
+  book         Book             @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  user         User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([bookId, startedAt])
+  @@map("summary_jobs")
 }
