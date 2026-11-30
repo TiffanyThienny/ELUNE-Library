@@ -235,6 +235,27 @@ function installPrismaStubs(prisma: any) {
       (b: any) => !deletedBookIds.includes(b.id) && (urls.includes(b.fileUrl) || urls.includes(b.coverUrl))
     ).length;
   };
+  const stubUserBooks = new Map<string, any>();
+  prisma.userBook.findUnique = async ({ where }: any) => {
+    const k = `${where?.userId_bookId?.userId}:${where?.userId_bookId?.bookId}`;
+    return stubUserBooks.get(k) || null;
+  };
+  prisma.userBook.create = async ({ data }: any) => {
+    const k = `${data.userId}:${data.bookId}`;
+    const row = { id: `ub-${stubUserBooks.size + 1}`, isFavorite: false, ...data };
+    stubUserBooks.set(k, row);
+    return row;
+  };
+  prisma.userBook.update = async ({ where, data }: any) => {
+    for (const [k, v] of stubUserBooks.entries()) {
+      if (v.id === where?.id) {
+        const updated = { ...v, ...data };
+        stubUserBooks.set(k, updated);
+        return updated;
+      }
+    }
+    return null;
+  };
   prisma.userBook.upsert = async () => {
     if (failNextUserBookUpsert) {
       failNextUserBookUpsert = false;
@@ -243,7 +264,33 @@ function installPrismaStubs(prisma: any) {
     return {};
   };
   prisma.bookmark.upsert = async ({ create }: any) => ({ id: 'bm-1', ...create });
-  prisma.note.create = async ({ data }: any) => ({ id: 'n-1', ...data });
+  const stubNotes = new Map<string, any>();
+  prisma.note.create = async ({ data, include }: any) => {
+    const id = `n-${stubNotes.size + 1}`;
+    const row: any = {
+      id,
+      ...data,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    if (include?.book) row.book = BOOKS[data.bookId] || { title: 'Book' };
+    if (include?.chapter) row.chapter = CHAPTERS[data.chapterId] || { title: 'Chapter' };
+    stubNotes.set(id, row);
+    return row;
+  };
+  prisma.note.findUnique = async ({ where }: any) => stubNotes.get(where?.id) || null;
+  prisma.note.delete = async ({ where }: any) => {
+    const existing = stubNotes.get(where?.id);
+    stubNotes.delete(where?.id);
+    return existing;
+  };
+  prisma.note.findMany = async ({ where }: any) => {
+    let list = Array.from(stubNotes.values()).filter((n) => n.userId === where?.userId);
+    if (where?.bookId) list = list.filter((n) => n.bookId === where.bookId);
+    if (where?.content?.startsWith) list = list.filter((n) => String(n.content).startsWith(where.content.startsWith));
+    if (where?.NOT?.content?.startsWith) list = list.filter((n) => !String(n.content).startsWith(where.NOT.content.startsWith));
+    return list;
+  };
 }
 
 async function main() {
@@ -561,17 +608,22 @@ async function main() {
   });
 
   await runTest('CORE reader: GET /api/reader/:id returns what the PDF reader needs (file + processing state)', async () => {
+    const prevNoteFindMany = (prisma as any).note.findMany;
     (prisma as any).bookmark.findMany = async () => [];
     (prisma as any).note.findMany = async () => [];
     (prisma as any).readingProgress.findUnique = async () => null;
-    const res = await fetch(`${baseUrl}/api/reader/${coreBookId}`, { headers: auth('u-owner') });
-    const json: any = await res.json();
-    assert(res.status === 200, `Expected 200, got ${res.status}`);
-    const b = json.data.book;
-    assert(b.hasFile === true && b.fileStreamUrl === `/api/books/${coreBookId}/file`, `file fields: ${JSON.stringify({ hasFile: b.hasFile, fileStreamUrl: b.fileStreamUrl })}`);
-    assert(b.processingStatus === 'READY' && b.isScanned === false, 'processing state missing');
-    const guest = await fetch(`${baseUrl}/api/reader/${coreBookId}`);
-    assert(guest.status === 403, `guest expected 403, got ${guest.status}`);
+    try {
+      const res = await fetch(`${baseUrl}/api/reader/${coreBookId}`, { headers: auth('u-owner') });
+      const json: any = await res.json();
+      assert(res.status === 200, `Expected 200, got ${res.status}`);
+      const b = json.data.book;
+      assert(b.hasFile === true && b.fileStreamUrl === `/api/books/${coreBookId}/file`, `file fields: ${JSON.stringify({ hasFile: b.hasFile, fileStreamUrl: b.fileStreamUrl })}`);
+      assert(b.processingStatus === 'READY' && b.isScanned === false, 'processing state missing');
+      const guest = await fetch(`${baseUrl}/api/reader/${coreBookId}`);
+      assert(guest.status === 403, `guest expected 403, got ${guest.status}`);
+    } finally {
+      (prisma as any).note.findMany = prevNoteFindMany;
+    }
   });
 
   await runTest('CORE progress: POST /api/reader/:id/progress saves frontend field names (chapterId/pageNumber)', async () => {
@@ -1506,6 +1558,95 @@ async function main() {
   await runTest('F-02 control: CORS rejects unknown origins when NODE_ENV is not development', async () => {
     const res = await fetch(`${baseUrl}/api/health`, { headers: { Origin: 'https://evil.example' } });
     assert(res.headers.get('access-control-allow-origin') !== 'https://evil.example', 'Unknown origin must not be echoed');
+  });
+
+  // ---------- Highlight & Favorites isolation ----------
+  await runTest('Highlight: user can create, list, and delete highlight without leaking into Notes', async () => {
+    const createRes = await fetch(`${baseUrl}/api/highlights`, {
+      method: 'POST',
+      headers: { ...auth('u-owner'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bookId: 'b-public',
+        chapterId: 'ch-public',
+        contentBlockId: 'cb-public',
+        pageNumber: 2,
+        text: 'Important highlighted passage',
+        color: 'sage',
+      }),
+    });
+    assert(createRes.status === 201, `Expected 201, got ${createRes.status}`);
+    const createdJson: any = await createRes.json();
+    const hlId = createdJson.data?.highlight?.id;
+    assert(Boolean(hlId), 'Highlight id must be returned');
+    assert(createdJson.data.highlight.color === 'sage', 'Highlight color must be preserved');
+    assert(createdJson.data.highlight.pageNumber === 2, 'Highlight pageNumber must be preserved');
+
+    // Owner sees highlight; other user sees empty highlights; Notes do not include highlight
+    const ownerListRes = await fetch(`${baseUrl}/api/highlights?bookId=b-public`, { headers: auth('u-owner') });
+    assert(ownerListRes.status === 200, `Expected 200, got ${ownerListRes.status}`);
+    const ownerList: any = await ownerListRes.json();
+    assert(ownerList.data?.highlights?.length === 1 && ownerList.data.highlights[0].id === hlId, `Owner must see own highlight, got ${JSON.stringify(ownerList)}`);
+
+    const otherListRes = await fetch(`${baseUrl}/api/highlights?bookId=b-public`, { headers: auth('u-other') });
+    const otherList: any = await otherListRes.json();
+    assert(otherList.data?.highlights?.length === 0, 'Other user must not see owner highlights');
+
+    const notesRes = await fetch(`${baseUrl}/api/books/b-public/notes`, { headers: auth('u-owner') });
+    const notesJson: any = await notesRes.json();
+    assert(notesJson.data?.notes?.length === 0, 'Highlights must not leak into regular Notes');
+
+    // Other user cannot delete owner's highlight
+    const otherDel = await fetch(`${baseUrl}/api/highlights/${hlId}`, {
+      method: 'DELETE',
+      headers: auth('u-other'),
+    });
+    assert(otherDel.status === 403, `Expected 403 for cross-user delete, got ${otherDel.status}`);
+
+    // Owner deletes own highlight
+    const ownerDel = await fetch(`${baseUrl}/api/highlights/${hlId}`, {
+      method: 'DELETE',
+      headers: auth('u-owner'),
+    });
+    assert(ownerDel.status === 200, `Expected 200 for owner delete, got ${ownerDel.status}`);
+  });
+
+  await runTest('Highlight: user cannot create highlight on another user private book', async () => {
+    const res = await fetch(`${baseUrl}/api/highlights`, {
+      method: 'POST',
+      headers: { ...auth('u-other'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bookId: 'b-private',
+        text: 'Attempted highlight',
+        color: 'amber',
+      }),
+    });
+    assert(res.status === 403, `Expected 403, got ${res.status}`);
+  });
+
+  await runTest('Favorites: user cannot favorite another user private book', async () => {
+    const res = await fetch(`${baseUrl}/api/library/favorite/b-private`, {
+      method: 'POST',
+      headers: auth('u-other'),
+    });
+    assert(res.status === 403, `Expected 403, got ${res.status}`);
+  });
+
+  await runTest('Favorites: owner can toggle favorite on public book and persist per user', async () => {
+    const res1 = await fetch(`${baseUrl}/api/library/favorite/b-public`, {
+      method: 'POST',
+      headers: auth('u-other'),
+    });
+    assert(res1.status === 200, `Expected 200, got ${res1.status}`);
+    const j1: any = await res1.json();
+    assert(j1.data?.isFavorite === true, 'First toggle sets isFavorite=true');
+
+    const res2 = await fetch(`${baseUrl}/api/library/favorite/b-public`, {
+      method: 'POST',
+      headers: auth('u-other'),
+    });
+    assert(res2.status === 200, `Expected 200, got ${res2.status}`);
+    const j2: any = await res2.json();
+    assert(j2.data?.isFavorite === false, 'Second toggle sets isFavorite=false');
   });
 
   // ---------- Teardown ----------

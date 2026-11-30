@@ -17,7 +17,7 @@ export const getBookNotes = async (req: Request, res: Response): Promise<void> =
     if (!(await ensureBookAccess(req, res, bookId))) return;
 
     const notes = await prisma.note.findMany({
-      where: { userId, bookId },
+      where: { userId, bookId, NOT: { content: { startsWith: '__ELUNE_HL__:' } } },
       include: {
         contentBlock: { select: { id: true, blockIndex: true, text: true, pageNumber: true } }
       },
@@ -40,7 +40,7 @@ export const getAllUserNotes = async (req: Request, res: Response): Promise<void
     }
 
     const notes = await prisma.note.findMany({
-      where: { userId },
+      where: { userId, NOT: { content: { startsWith: '__ELUNE_HL__:' } } },
       include: {
         book: { select: { id: true, title: true, author: true, coverBg: true } },
         chapter: { select: { id: true, chapterNumber: true, title: true } },

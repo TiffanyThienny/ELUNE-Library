@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useReader } from '../context/ReaderContext';
 import { aiService } from '../services/api';
 import { ListTree, Loader2, AlertTriangle } from 'lucide-react';
+import { renderMarkdown } from '../utils/renderMarkdown';
 
 /** OCR batches are stored as chapters named "Pages X–Y"; they are page ranges, not real chapters. */
 const isPageRange = (title: string) => /^Pages \d+\s*[–-]\s*\d+$/.test(title.trim());
@@ -94,16 +95,28 @@ export const ChapterSummaryPanel: React.FC = () => {
         </p>
       )}
       {result && !loading && (
-        <div className="space-y-1.5 text-xs text-[#2C2421] font-serif-literata" data-chapter-summary-result>
-          <p className="text-[10px] font-sans font-semibold text-emerald-800 bg-emerald-50 px-2 py-1 rounded-lg">
+        <div className="space-y-3 pt-2 border-t border-[#F2ECE1]" data-chapter-summary-result>
+          <p className="text-[10px] font-sans font-semibold text-emerald-800 bg-emerald-50 px-2.5 py-1 rounded-lg">
             AI-generated{result.coverage ? `, based on pages ${result.coverage.fromPage}–${result.coverage.toPage}` : ''}.
           </p>
-          <p className="leading-relaxed">{result.summary}</p>
-          {result.keyPoints.length > 0 && (
-            <ul className="list-disc pl-4 space-y-0.5">
-              {result.keyPoints.map((k, i) => <li key={i}>{k}</li>)}
-            </ul>
-          )}
+          <div className="max-h-[45vh] overflow-y-auto pr-1 space-y-3">
+            {renderMarkdown(result.summary)}
+            {result.keyPoints.length > 0 && (
+              <div className="pt-2 border-t border-[#F2ECE1] space-y-1.5">
+                <h4 className="text-[11px] font-bold text-[#8C7355] uppercase tracking-wide">
+                  Key Takeaways
+                </h4>
+                <ul className="space-y-1.5 pl-1">
+                  {result.keyPoints.map((k, i) => (
+                    <li key={i} className="text-xs text-[#2C2421] leading-relaxed flex gap-2">
+                      <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-[#8C7355] shrink-0" />
+                      <span>{k}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -100,89 +100,6 @@ export const UserDashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* All Available Books Catalog */}
-      <section className="space-y-6">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#E8DFD3] pb-4">
-          <div>
-            <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#8C7355] mb-1">
-              <Sparkles className="w-3.5 h-3.5" />
-              Sanctuary Library Collection
-            </div>
-            <h2 className="font-serif-literata text-2xl font-bold text-[#2C2421]">
-              All Available Books
-            </h2>
-            <p className="text-xs text-[#665A4F] mt-0.5">
-              Explore and start reading any volume published across the sanctuary.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <div className="relative w-full sm:w-64">
-              <Search className="w-4 h-4 text-[#8C7355] absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder="Search all books..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-4 py-2 rounded-xl border border-[#E8DFD3] bg-white text-xs text-[#2C2421] placeholder-[#A69888] focus:outline-hidden focus:border-[#8C7355]"
-              />
-            </div>
-            <Link
-              to="/explore"
-              className="text-xs font-semibold text-[#8C7355] hover:text-[#2C2421] flex items-center gap-1 shrink-0"
-            >
-              Filters <ArrowRight className="w-3.5 h-3.5" />
-            </Link>
-          </div>
-        </div>
-
-        {allBooks.length > 0 ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 gap-6">
-            {allBooks
-              .filter(
-                (b) =>
-                  !searchQuery.trim() ||
-                  b.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                  b.author.toLowerCase().includes(searchQuery.toLowerCase())
-              )
-              .map((book) => (
-                <BookCard key={book.id} book={book} />
-              ))}
-          </div>
-        ) : (
-          <EmptyState
-            title="Loading Library Collection..."
-            subtitle="Fetching volumes available across the system."
-          />
-        )}
-      </section>
-
-      {/* Learning Statistics Grid */}
-      <section className="space-y-4">
-        <h2 className="font-serif-literata text-xl font-bold text-[#2C2421]">
-          Your Learning Statistics
-        </h2>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-          {statCards.map((card, idx) => {
-            const Icon = card.icon;
-            return (
-              <div
-                key={idx}
-                className="bg-white border border-[#E8DFD3] rounded-2xl p-4 shadow-2xs flex flex-col justify-between"
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <Icon className={`w-4 h-4 ${card.color}`} />
-                  <span className="text-xl font-bold font-serif-literata text-[#2C2421]">
-                    {card.value}
-                  </span>
-                </div>
-                <span className="text-[11px] font-medium text-[#8C7355]">{card.label}</span>
-              </div>
-            );
-          })}
-        </div>
-      </section>
-
       {/* Continue Reading Section */}
       <section className="space-y-4">
         <div className="flex items-center justify-between">
@@ -242,6 +159,89 @@ export const UserDashboardPage: React.FC = () => {
             subtitle="Explore our library and dive into any volume to begin tracking your reading journey."
             actionText="Browse Library"
             actionOnClick={() => (window.location.href = '/explore')}
+          />
+        )}
+      </section>
+
+      {/* Learning Statistics Grid */}
+      <section className="space-y-4">
+        <h2 className="font-serif-literata text-xl font-bold text-[#2C2421]">
+          Your Learning Statistics
+        </h2>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+          {statCards.map((card, idx) => {
+            const Icon = card.icon;
+            return (
+              <div
+                key={idx}
+                className="bg-white border border-[#E8DFD3] rounded-2xl p-4 shadow-2xs flex flex-col justify-between"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <Icon className={`w-4 h-4 ${card.color}`} />
+                  <span className="text-xl font-bold font-serif-literata text-[#2C2421]">
+                    {card.value}
+                  </span>
+                </div>
+                <span className="text-[11px] font-medium text-[#8C7355]">{card.label}</span>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* All Available Books Catalog */}
+      <section className="space-y-6">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#E8DFD3] pb-4">
+          <div>
+            <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#8C7355] mb-1">
+              <Sparkles className="w-3.5 h-3.5" />
+              Sanctuary Library Collection
+            </div>
+            <h2 className="font-serif-literata text-2xl font-bold text-[#2C2421]">
+              All Available Books
+            </h2>
+            <p className="text-xs text-[#665A4F] mt-0.5">
+              Explore and start reading any volume published across the sanctuary.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-[#8C7355] absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Search all books..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full pl-9 pr-4 py-2 rounded-xl border border-[#E8DFD3] bg-white text-xs text-[#2C2421] placeholder-[#A69888] focus:outline-hidden focus:border-[#8C7355]"
+              />
+            </div>
+            <Link
+              to="/explore"
+              className="text-xs font-semibold text-[#8C7355] hover:text-[#2C2421] flex items-center gap-1 shrink-0"
+            >
+              Filters <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+        </div>
+
+        {allBooks.length > 0 ? (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 gap-6">
+            {allBooks
+              .filter(
+                (b) =>
+                  !searchQuery.trim() ||
+                  b.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+                  b.author.toLowerCase().includes(searchQuery.toLowerCase())
+              )
+              .map((book) => (
+                <BookCard key={book.id} book={book} />
+              ))}
+          </div>
+        ) : (
+          <EmptyState
+            title="Loading Library Collection..."
+            subtitle="Fetching volumes available across the system."
           />
         )}
       </section>

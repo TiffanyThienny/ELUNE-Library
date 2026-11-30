@@ -20,10 +20,11 @@ import {
   X,
   SlidersHorizontal,
   Sparkles,
+  Heart,
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 
-type TabType = 'all' | 'private' | 'uploads' | 'saved';
+type TabType = 'all' | 'favorites' | 'private' | 'uploads' | 'saved';
 type SortType = 'newest' | 'title-asc' | 'title-desc' | 'author-asc' | 'pages-desc' | 'pages-asc';
 type StatusFilter = 'all' | 'private' | 'pending' | 'approved';
 type ViewMode = 'grid' | 'list';
@@ -89,11 +90,16 @@ export const PersonalLibraryPage: React.FC = () => {
     };
   }, [reloadKey]);
 
-  // Merge unique books across saved library and user uploads
+  // Merge unique books across saved library and user uploads, preserving isFavorite from libraryBooks
   const combinedBooks = useMemo(() => {
+    const libMap = new Map<string, Book>();
+    libraryBooks.forEach((b) => libMap.set(b.id, b));
     const map = new Map<string, Book>();
     // Priority to uploadedBooks so user status (PENDING/PRIVATE) is accurate
-    uploadedBooks.forEach((b) => map.set(b.id, b));
+    uploadedBooks.forEach((b) => {
+      const libMatch = libMap.get(b.id);
+      map.set(b.id, { ...b, isFavorite: libMatch?.isFavorite ?? b.isFavorite });
+    });
     libraryBooks.forEach((b) => {
       if (!map.has(b.id)) {
         map.set(b.id, b);
@@ -101,6 +107,30 @@ export const PersonalLibraryPage: React.FC = () => {
     });
     return Array.from(map.values());
   }, [libraryBooks, uploadedBooks]);
+
+  const favoriteBooks = useMemo(
+    () => combinedBooks.filter((b) => Boolean(b.isFavorite)),
+    [combinedBooks]
+  );
+
+  const handleToggleFavorite = async (bookId: string) => {
+    try {
+      const res = await libraryService.toggleFavorite(bookId);
+      if (res.success && res.data) {
+        const nextFav = Boolean(res.data.isFavorite);
+        setLibraryBooks((prev) => {
+          const exists = prev.some((b) => b.id === bookId);
+          if (exists) {
+            return prev.map((b) => (b.id === bookId ? { ...b, isFavorite: nextFav } : b));
+          }
+          const uploadedMatch = uploadedBooks.find((b) => b.id === bookId);
+          return uploadedMatch ? [{ ...uploadedMatch, isFavorite: nextFav }, ...prev] : prev;
+        });
+      }
+    } catch (err) {
+      console.error('Failed to toggle favorite', err);
+    }
+  };
 
   // Metrics for structured top stats bar
   const metrics = useMemo(() => {
@@ -123,6 +153,8 @@ export const PersonalLibraryPage: React.FC = () => {
     let list: Book[] = [];
     if (activeTab === 'all') {
       list = [...combinedBooks];
+    } else if (activeTab === 'favorites') {
+      list = [...favoriteBooks];
     } else if (activeTab === 'private') {
       list = [...privateBooks];
     } else if (activeTab === 'uploads') {
@@ -174,7 +206,7 @@ export const PersonalLibraryPage: React.FC = () => {
     }
 
     return list;
-  }, [combinedBooks, privateBooks, uploadedBooks, libraryBooks, activeTab, statusFilter, searchQuery, sortBy, uploadedId]);
+  }, [combinedBooks, favoriteBooks, privateBooks, uploadedBooks, libraryBooks, activeTab, statusFilter, searchQuery, sortBy, uploadedId]);
 
   const recentlyUploadedBook = useMemo(
     () => (uploadedId ? combinedBooks.find((b) => b.id === uploadedId) : null),
@@ -332,6 +364,24 @@ export const PersonalLibraryPage: React.FC = () => {
         >
           All Volumes ({combinedBooks.length})
           {activeTab === 'all' && (
+            <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#8C7355]" />
+          )}
+        </button>
+
+        <button
+          onClick={() => {
+            setActiveTab('favorites');
+            setStatusFilter('all');
+          }}
+          className={`pb-3 text-xs sm:text-sm font-semibold transition-colors relative whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
+            activeTab === 'favorites'
+              ? 'text-[#2C2421]'
+              : 'text-[#8C7355] hover:text-[#2C2421]'
+          }`}
+        >
+          <Heart className={`w-3.5 h-3.5 ${activeTab === 'favorites' ? 'text-rose-600 fill-current' : 'text-[#8C7355]'}`} />
+          Favorites ({favoriteBooks.length})
+          {activeTab === 'favorites' && (
             <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#8C7355]" />
           )}
         </button>
@@ -554,6 +604,8 @@ export const PersonalLibraryPage: React.FC = () => {
                   <BookCard
                     book={book}
                     showStatus={true}
+                    isFavorite={Boolean(book.isFavorite)}
+                    onToggleFavorite={handleToggleFavorite}
                   />
                 </div>
               );

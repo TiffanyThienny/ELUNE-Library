@@ -15,6 +15,7 @@ import {
 } from '../src/utils/uploadReliability';
 import { summaryTextFromResponse, answerFromResponse } from '../src/utils/aiResponse';
 import { computePageProgress } from '../src/utils/readingProgress';
+import { searchInChapters } from '../src/utils/bookSearch';
 
 const results: { name: string; ok: boolean; err?: string }[] = [];
 function assert(c: boolean, m: string) { if (!c) throw new Error(m); }
@@ -194,6 +195,36 @@ async function main() {
     mem.elune_user = JSON.stringify({ ...other, role: 'ADMIN' }); // admin can open it, but has its own progress
     const adminView: any = handleFallbackRequest('/api/reader/uploaded-1', { method: 'GET' });
     assert(adminView.data.readingProgress.currentPage === 1, 'progress is per user');
+  });
+
+  // ---- Search Inside Book ----
+  await t('search: finds matches across chapters with pageNumber and snippet', () => {
+    const sampleChapters: any[] = [
+      {
+        id: 'ch-1',
+        chapterNumber: 1,
+        title: 'Photosynthesis',
+        contentBlocks: [
+          { id: 'b-1', pageNumber: 3, text: 'Plants use chlorophyll to capture sunlight energy.' },
+          { id: 'b-2', pageNumber: 4, text: 'Sunlight drives the conversion of water and carbon dioxide.' },
+        ],
+      },
+      {
+        id: 'ch-2',
+        chapterNumber: 2,
+        title: 'Respiration',
+        contentBlocks: [
+          { id: 'b-3', pageNumber: 12, text: 'Cellular respiration releases stored energy.' },
+        ],
+      },
+    ];
+    const hits = searchInChapters(sampleChapters, 'sunlight');
+    assert(hits.length === 2, `Expected 2 hits, got ${hits.length}`);
+    assert(hits[0].pageNumber === 3 && hits[0].chapterTitle === 'Photosynthesis', 'first hit metadata');
+    assert(hits[1].pageNumber === 4, 'second hit pageNumber');
+    assert(hits[0].snippet.toLowerCase().includes('sunlight'), 'snippet contains match');
+    assert(searchInChapters(sampleChapters, '   ').length === 0, 'empty query returns []');
+    assert(searchInChapters(sampleChapters, 'quantum').length === 0, 'unmatched query returns []');
   });
 
   const failed = results.filter((r) => !r.ok).length;

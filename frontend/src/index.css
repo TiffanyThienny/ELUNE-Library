@@ -36,3 +36,49 @@
   border-radius: 0.5rem;
   transition: all 0.25s ease-in-out;
 }
+
+/* PDF.js selectable text layer overlay */
+.elune-pdf-textlayer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  line-height: 1;
+  text-align: initial;
+  user-select: text;
+  -webkit-user-select: text;
+  /* pointer-events: all so text is selectable */
+  pointer-events: all;
+}
+
+.elune-pdf-textlayer span,
+.elune-pdf-textlayer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  /* transform-origin must be top-left so PDF.js scale transforms work */
+  transform-origin: 0% 0%;
+  border-radius: 2px;
+  /* Smooth highlight transitions */
+  transition: background-color 0.15s ease;
+}
+
+.elune-pdf-textlayer ::selection {
+  background: rgba(140, 115, 85, 0.35);
+  color: transparent;
+}
+
+/* Highlight marker applied by JS */
+.elune-pdf-textlayer span.hl-amber { background-color: rgba(251, 191, 36, 0.38); }
+.elune-pdf-textlayer span.hl-sage  { background-color: rgba(134, 239, 172, 0.40); }
+.elune-pdf-textlayer span.hl-rose  { background-color: rgba(253, 164, 175, 0.42); }
+.elune-pdf-textlayer span.hl-sky   { background-color: rgba(147, 197, 253, 0.42); }
+.elune-pdf-textlayer span.hl-search {
+  background-color: rgba(253, 224, 71, 0.50);
+  outline: 1.5px dashed rgba(217, 119, 6, 0.75);
+}
+.elune-pdf-textlayer span.hl-search-active {
+  background-color: rgba(245, 158, 11, 0.62);
+  outline: 2px solid rgba(180, 83, 9, 0.95);
+}

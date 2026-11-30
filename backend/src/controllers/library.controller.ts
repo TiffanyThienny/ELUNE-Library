@@ -142,6 +142,17 @@ export const toggleFavorite = async (req: Request, res: Response): Promise<void>
       return;
     }
 
+    const book = await prisma.book.findUnique({ where: { id: bookId } });
+    if (!book) {
+      sendError(res, `Book not found with ID ${bookId}`, 'NOT_FOUND', 404);
+      return;
+    }
+
+    if (!canUserAccessBook(book, req.user)) {
+      sendError(res, 'Access denied. You cannot favorite a private or unapproved volume.', 'FORBIDDEN', 403);
+      return;
+    }
+
     const userBook = await prisma.userBook.findUnique({
       where: {
         userId_bookId: {

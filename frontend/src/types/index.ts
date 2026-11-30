@@ -51,6 +51,7 @@ export interface Book {
   updatedAt: string;
   chapters?: Chapter[];
   isScanned?: boolean;
+  isFavorite?: boolean;
   processingStatus?: 'QUEUED' | 'PROCESSING' | 'READY' | 'FAILED';
   processingError?: string | null;
   _count?: {
@@ -133,6 +134,23 @@ export interface Bookmark {
     chapterNumber: number;
   };
   contentBlock?: ContentBlock;
+}
+
+export type HighlightColor = 'amber' | 'sage' | 'rose' | 'sky';
+
+export interface HighlightItem {
+  id: string;
+  bookId: string;
+  bookTitle?: string;
+  chapterId: string;
+  chapterTitle?: string;
+  contentBlockId: string;
+  pageNumber: number;
+  text: string;
+  color: HighlightColor;
+  startOffset?: number;
+  endOffset?: number;
+  createdAt: string;
 }
 
 export interface Note {

@@ -7,6 +7,7 @@ import { API_BASE_URL, IS_DEMO_MOCK_MODE, isApiReachableFromPage } from '../serv
 import { getDemoBookAccess } from '../services/mockFallback';
 import { useAuth } from '../context/AuthContext';
 import { classifyAccessProbe, decideCachedPdfUse, resolveAccessAuthority, AccessProbeResult } from '../utils/pdfCachePolicy';
+import { HighlightColor, HighlightItem } from '../types';
 
 type PdfErrorKind = 'denied' | 'missing' | 'network' | 'invalid';
 
@@ -52,6 +53,8 @@ import {
   ZoomIn,
   ZoomOut,
   Maximize2,
+  Minimize2,
+  RotateCcw,
   FileText,
   Loader2,
   AlertTriangle,
@@ -71,7 +74,22 @@ interface PdfVisualReaderProps {
   onPageChange?: (page: number, totalPages: number) => void;
   /** External navigation (note "Jump", bookmark): a new nonce moves the viewer to `page`. */
   pageRequest?: { page: number; nonce: number } | null;
+  /** Active Search Inside Book query to temporarily highlight on the rendered page. */
+  searchQuery?: string;
+  /** Saved user highlights for this book. */
+  highlights?: HighlightItem[];
+  /** Save a new text highlight on the current PDF page. */
+  onCreateHighlight?: (payload: { text: string; color: HighlightColor; pageNumber: number }) => Promise<void>;
+  /** Whether the current page is bookmarked by the user. */
+  isBookmarked?: boolean;
 }
+
+const HIGHLIGHT_RGBA: Record<HighlightColor, string> = {
+  amber: 'rgba(251, 191, 36, 0.36)',
+  sage: 'rgba(134, 239, 172, 0.36)',
+  rose: 'rgba(253, 164, 175, 0.38)',
+  sky: 'rgba(147, 197, 253, 0.38)',
+};
 
 export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
   bookId,
@@ -80,6 +98,10 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
   initialPage = 1,
   onPageChange,
   pageRequest,
+  searchQuery = '',
+  highlights = [],
+  onCreateHighlight,
+  isBookmarked = false,
 }) => {
   const [currentPage, setCurrentPage] = useState<number>(initialPage);
   const [totalPages, setTotalPages] = useState<number>(propTotalPages || 1);
@@ -89,13 +111,39 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [isMissingBinary, setIsMissingBinary] = useState<boolean>(false);
   const [errorKind, setErrorKind] = useState<PdfErrorKind | null>(null);
+  const [selectedText, setSelectedText] = useState<string>('');
+  const [savingHighlight, setSavingHighlight] = useState<boolean>(false);
+  const [highlightError, setHighlightError] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const { user } = useAuth();
   const userId = user?.id ?? null;
 
+  const viewerContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
   const pdfDocRef = useRef<any>(null);
   const renderTaskRef = useRef<any>(null);
   const loadSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement && viewerContainerRef.current) {
+        await viewerContainerRef.current.requestFullscreen();
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch (err) {
+      console.warn('[Elunè] Fullscreen request failed:', err);
+    }
+  };
 
   const initPdf = async (customFile?: File) => {
     const loadSeq = ++loadSeqRef.current;
@@ -217,12 +265,93 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
     onPageChangeRef.current?.(currentPage, pdfDocRef.current.numPages);
   }, [currentPage, loading]);
 
-  // Render Page on Canvas
+  const applyTextLayerHighlights = () => {
+    const container = textLayerRef.current;
+    if (!container) return;
+    const spans = Array.from(container.querySelectorAll<HTMLSpanElement>('span'));
+    const q = searchQuery.trim().replace(/\s+/g, ' ').toLowerCase();
+    const pageHighlights = highlights.filter((h) => (h.pageNumber || 1) === currentPage);
+
+    // Clear all existing highlight classes
+    for (const span of spans) {
+      span.classList.remove('hl-amber', 'hl-sage', 'hl-rose', 'hl-sky', 'hl-search', 'hl-search-active');
+      span.style.backgroundColor = '';
+    }
+
+    if (!spans.length) return;
+
+    // Build normalized page text with span character ranges for accurate multi-span matching.
+    let normText = '';
+    const ranges: { span: HTMLSpanElement; start: number; end: number }[] = [];
+    for (const span of spans) {
+      const piece = (span.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!piece) continue;
+      if (normText.length > 0 && !normText.endsWith(' ')) {
+        normText += ' ';
+      }
+      const start = normText.length;
+      normText += piece;
+      const end = normText.length;
+      ranges.push({ span, start, end });
+    }
+
+    const markRange = (matchStart: number, matchEnd: number, cls: string) => {
+      for (const r of ranges) {
+        if (r.end > matchStart && r.start < matchEnd) {
+          r.span.classList.add(cls);
+        }
+      }
+    };
+
+    // Apply saved highlights first
+    for (const hl of pageHighlights) {
+      const hlNorm = hl.text.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!hlNorm) continue;
+      const cls = `hl-${hl.color}`;
+      let from = 0;
+      let matched = false;
+      while (from < normText.length) {
+        const idx = normText.indexOf(hlNorm, from);
+        if (idx === -1) break;
+        markRange(idx, idx + hlNorm.length, cls);
+        matched = true;
+        from = idx + Math.max(1, hlNorm.length);
+      }
+      if (!matched && hlNorm.length >= 6) {
+        for (const r of ranges) {
+          const t = (r.span.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (t.length >= 6 && hlNorm.includes(t)) {
+            r.span.classList.add(cls);
+          }
+        }
+      }
+    }
+
+    // Apply search highlights (visually distinct from permanent highlights)
+    if (q) {
+      let from = 0;
+      let first = true;
+      while (from < normText.length) {
+        const idx = normText.indexOf(q, from);
+        if (idx === -1) break;
+        markRange(idx, idx + q.length, first ? 'hl-search-active' : 'hl-search');
+        first = false;
+        from = idx + Math.max(1, q.length);
+      }
+    }
+  };
+
+  useEffect(() => {
+    applyTextLayerHighlights();
+  }, [searchQuery, highlights, currentPage, rendering]);
+
+  // Render Page on Canvas + selectable PDF.js text layer
   useEffect(() => {
     if (!pdfDocRef.current || loading) return;
 
     let isCancelled = false;
     setRendering(true);
+    setSelectedText('');
 
     async function renderPage() {
       try {
@@ -254,8 +383,42 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
         renderTaskRef.current = renderTask;
 
         await renderTask.promise;
+        if (isCancelled) return;
+
+        // Render the selectable text layer for highlight & selection support.
+        // PDF.js v3.x: renderTextLayer({ textContentSource, container, viewport }) → { promise }
+        const textContainer = textLayerRef.current;
+        if (textContainer) {
+          try {
+            textContainer.innerHTML = '';
+            // Explicitly size + position the overlay to match the canvas pixel-for-pixel.
+            textContainer.style.width = `${viewport.width}px`;
+            textContainer.style.height = `${viewport.height}px`;
+            textContainer.style.setProperty('--scale-factor', String(scale));
+
+            const textContent = await page.getTextContent();
+            if (isCancelled) return;
+
+            const renderTextLayer = (pdfjsLib as any).renderTextLayer;
+            if (typeof renderTextLayer === 'function') {
+              const task = renderTextLayer({
+                textContentSource: textContent,
+                container: textContainer,
+                viewport,
+                textDivs: [],
+              });
+              // Both v3.x (returns {promise}) and direct-promise shapes:
+              await (task?.promise ?? task);
+            }
+          } catch (tlErr) {
+            // Text layer failure must NOT block the page render — log and continue.
+            console.warn('[Elunè] Text layer render failed:', tlErr);
+          }
+        }
+
         if (!isCancelled) {
           setRendering(false);
+          applyTextLayerHighlights();
         }
       } catch (err: any) {
         if (err.name !== 'RenderingCancelledException') {
@@ -300,6 +463,32 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
   const goToPrev = () => {
     if (currentPage > 1) {
       setCurrentPage((p) => p - 1);
+    }
+  };
+
+  const handleTextSelection = () => {
+    if (!onCreateHighlight) return;
+    const sel = window.getSelection()?.toString().trim() || '';
+    if (sel.length >= 2) {
+      setSelectedText(sel.slice(0, 1800));
+      setHighlightError(null);
+    } else {
+      setSelectedText('');
+    }
+  };
+
+  const handleSaveHighlight = async (color: HighlightColor) => {
+    if (!onCreateHighlight || !selectedText || savingHighlight) return;
+    setSavingHighlight(true);
+    setHighlightError(null);
+    try {
+      await onCreateHighlight({ text: selectedText, color, pageNumber: currentPage });
+      setSelectedText('');
+      window.getSelection()?.removeAllRanges();
+    } catch (err: any) {
+      setHighlightError(err?.message || 'Could not save highlight.');
+    } finally {
+      setSavingHighlight(false);
     }
   };
 
@@ -409,9 +598,16 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
   }
 
   return (
-    <div className="space-y-6">
+    <div
+      ref={viewerContainerRef}
+      className={
+        isFullscreen
+          ? 'space-y-4 bg-[#FAF7F2] p-4 sm:p-6 h-screen overflow-y-auto flex flex-col'
+          : 'space-y-6'
+      }
+    >
       {/* Notice Banner */}
-      <div className="bg-[#FAF7F2] border border-[#E8DFD3] rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+      <div className="bg-[#FAF7F2] border border-[#E8DFD3] rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs shrink-0">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-xl bg-white border border-[#E8DFD3] flex items-center justify-center text-[#8C7355] shrink-0">
             <FileText className="w-4 h-4" />
@@ -419,7 +615,7 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
           <div>
             <span className="font-bold text-[#2C2421]">Physical Document Scan (Visual Mode)</span>
             <p className="text-[#8C7355] text-[11px]">
-              This book is preserved in original visual pages. Turn pages or zoom in below to read.
+              Select text directly on the page to highlight, or use zoom &amp; page controls below.
             </p>
           </div>
         </div>
@@ -427,9 +623,11 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
         {/* Zoom & View Controls */}
         <div className="flex items-center gap-1.5 self-end sm:self-auto bg-white border border-[#E8DFD3] rounded-xl p-1 shadow-2xs">
           <button
-            onClick={() => setScale((s) => Math.max(0.7, s - 0.15))}
-            className="p-1.5 rounded-lg text-[#665A4F] hover:text-[#2C2421] hover:bg-[#FAF7F2] transition-colors"
+            type="button"
+            onClick={() => setScale((s) => Math.max(0.7, Number((s - 0.15).toFixed(2))))}
+            className="p-1.5 rounded-lg text-[#665A4F] hover:text-[#2C2421] hover:bg-[#FAF7F2] transition-colors cursor-pointer"
             title="Zoom Out"
+            aria-label="Zoom Out"
           >
             <ZoomOut className="w-4 h-4" />
           </button>
@@ -437,22 +635,80 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
             {Math.round(scale * 100)}%
           </span>
           <button
-            onClick={() => setScale((s) => Math.min(2.5, s + 0.15))}
-            className="p-1.5 rounded-lg text-[#665A4F] hover:text-[#2C2421] hover:bg-[#FAF7F2] transition-colors"
+            type="button"
+            onClick={() => setScale((s) => Math.min(2.5, Number((s + 0.15).toFixed(2))))}
+            className="p-1.5 rounded-lg text-[#665A4F] hover:text-[#2C2421] hover:bg-[#FAF7F2] transition-colors cursor-pointer"
             title="Zoom In"
+            aria-label="Zoom In"
           >
             <ZoomIn className="w-4 h-4" />
           </button>
+          <button
+            type="button"
+            onClick={() => setScale(1.2)}
+            className="p-1.5 rounded-lg text-[#665A4F] hover:text-[#2C2421] hover:bg-[#FAF7F2] transition-colors cursor-pointer"
+            title="Reset Zoom (120%)"
+            aria-label="Reset Zoom"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
           <div className="h-4 w-px bg-[#E8DFD3] mx-0.5" />
           <button
-            onClick={() => setScale(1.2)}
-            className="p-1.5 rounded-lg text-[#665A4F] hover:text-[#2C2421] hover:bg-[#FAF7F2] transition-colors"
-            title="Reset Zoom"
+            type="button"
+            onClick={toggleFullscreen}
+            className="p-1.5 rounded-lg text-[#665A4F] hover:text-[#2C2421] hover:bg-[#FAF7F2] transition-colors cursor-pointer"
+            title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+            aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
           >
-            <Maximize2 className="w-3.5 h-3.5" />
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
         </div>
       </div>
+
+      {/* Sticky Highlight Selection Action Bar */}
+      {selectedText && onCreateHighlight && (
+        <div className="sticky top-20 z-30 bg-white/95 backdrop-blur-md border border-[#8C7355]/40 rounded-2xl px-4 py-2.5 shadow-md flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span className="text-[#665A4F] truncate max-w-xs sm:max-w-md">
+            Highlight: <strong className="text-[#2C2421] font-serif-literata">“{selectedText}”</strong>
+          </span>
+          <div className="flex items-center gap-2">
+            {(
+              [
+                { color: 'amber', label: 'Amber', cls: 'bg-amber-300 border-amber-500' },
+                { color: 'sage', label: 'Sage', cls: 'bg-emerald-300 border-emerald-500' },
+                { color: 'rose', label: 'Rose', cls: 'bg-rose-300 border-rose-500' },
+                { color: 'sky', label: 'Sky', cls: 'bg-sky-300 border-sky-500' },
+              ] as { color: HighlightColor; label: string; cls: string }[]
+            ).map((c) => (
+              <button
+                key={c.color}
+                type="button"
+                disabled={savingHighlight}
+                onClick={() => handleSaveHighlight(c.color)}
+                className={`w-6 h-6 rounded-full border-2 ${c.cls} hover:scale-110 transition-transform disabled:opacity-50 cursor-pointer`}
+                title={`Highlight in ${c.label}`}
+                aria-label={`Highlight in ${c.label}`}
+              />
+            ))}
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedText('');
+                window.getSelection()?.removeAllRanges();
+              }}
+              className="text-[11px] text-[#8C7355] hover:text-[#2C2421] ml-1 cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {highlightError && (
+        <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+          {highlightError}
+        </p>
+      )}
 
       {/* Main Canvas Viewer */}
       <div className="relative bg-[#FAF7F2] border border-[#E8DFD3] rounded-3xl p-4 sm:p-8 flex flex-col items-center justify-center min-h-[380px] sm:min-h-[600px] overflow-auto shadow-inner">
@@ -465,11 +721,34 @@ export const PdfVisualReader: React.FC<PdfVisualReaderProps> = ({
           </div>
         )}
 
-        <canvas
-          ref={canvasRef}
-          className="rounded-xl shadow-lg border border-black/10 bg-white transition-transform"
-          style={{ maxWidth: scale > 1.2 ? 'none' : '100%' }}
-        />
+        <div
+          className="relative inline-block"
+          onMouseUp={handleTextSelection}
+          onTouchEnd={handleTextSelection}
+        >
+          {isBookmarked && (
+            <div
+              title={`Page ${currentPage} is bookmarked`}
+              aria-label={`Page ${currentPage} is bookmarked`}
+              data-bookmark-ribbon
+              className="absolute -top-1 right-6 z-20 pointer-events-none select-none drop-shadow-sm"
+            >
+              <svg width="28" height="42" viewBox="0 0 28 42" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <path d="M2 0H26V39L14 30L2 39V0Z" fill="#8C7355" stroke="#2C2421" strokeWidth="1.5" />
+              </svg>
+            </div>
+          )}
+          <canvas
+            ref={canvasRef}
+            className="rounded-xl shadow-lg border border-black/10 bg-white transition-transform block"
+            style={{ maxWidth: 'none' }}
+          />
+          <div
+            ref={textLayerRef}
+            className="elune-pdf-textlayer"
+            style={{ top: 0, left: 0 }}
+          />
+        </div>
       </div>
 
       {/* Floating Bottom Page Bar */}

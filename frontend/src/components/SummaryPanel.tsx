@@ -6,6 +6,7 @@ import { aiService, IS_DEMO_MOCK_MODE, type SummaryJobStatus } from '../services
 import { summaryTextFromResponse, summaryErrorTitle, summaryStageLabel } from '../utils/aiResponse';
 import { FileText, RefreshCw, Sparkles, AlertTriangle } from 'lucide-react';
 import { LoadingState } from './LoadingState';
+import { renderMarkdown } from '../utils/renderMarkdown';
 
 type SummaryMeta = {
   source?: string; model?: string; fallbackReason?: string; cached?: boolean; savedAt?: string;
@@ -199,8 +200,8 @@ export const SummaryPanel: React.FC = () => {
             </p>
           )}
 
-          <div className="text-xs text-[#2C2421] leading-relaxed whitespace-pre-line font-serif-literata">
-            {summaryText}
+          <div className="max-h-[65vh] overflow-y-auto pr-1" data-summary-text>
+            {renderMarkdown(summaryText)}
           </div>
         </div>
       )}

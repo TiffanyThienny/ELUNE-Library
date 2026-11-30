@@ -36,7 +36,7 @@ router.post('/quiz/:bookId', authenticateJwt, generateQuiz);
 router.get('/quiz/:bookId', optionalAuth, getQuiz);
 router.post('/mindmap/:bookId', authenticateJwt, generateMindMap);
 router.post('/narration/book/:bookId', authenticateJwt, narrateBookSummary);
-router.get('/narration/book/:bookId/status', optionalAuth, getNarrationStatus);
+router.get('/narration/book/:bookId/status', authenticateJwt, getNarrationStatus);
 router.get('/narration/book/:bookId/audio', authenticateJwt, getNarrationAudio);
 
 export default router;

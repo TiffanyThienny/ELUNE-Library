@@ -3,19 +3,24 @@ import { CoverImage } from './CoverImage';
 import { Link } from 'react-router-dom';
 import { Book } from '../types';
 import { resolveAssetUrl } from '../services/api';
-import { BookOpen, Lock, Globe, Clock, CheckCircle2, AlertCircle } from 'lucide-react';
+import { BookOpen, Lock, Globe, Clock, CheckCircle2, AlertCircle, Heart } from 'lucide-react';
 
 interface BookCardProps {
   book: Book;
   showStatus?: boolean;
   progressPercentage?: number;
+  isFavorite?: boolean;
+  onToggleFavorite?: (bookId: string) => void;
 }
 
 export const BookCard: React.FC<BookCardProps> = ({
   book,
   showStatus = false,
   progressPercentage,
+  isFavorite,
+  onToggleFavorite,
 }) => {
+  const favored = isFavorite ?? Boolean(book.isFavorite);
   // Format fallback cover
   const fallbackCover = (
     <div className="w-full h-full bg-gradient-to-br from-[#EBDDC8] to-[#D9C8B4] flex flex-col justify-end p-4 text-[#2C2421]">
@@ -86,6 +91,26 @@ export const BookCard: React.FC<BookCardProps> = ({
               style={{ width: `${Math.min(100, progressPercentage)}%` }}
             />
           </div>
+        )}
+
+        {onToggleFavorite && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onToggleFavorite(book.id);
+            }}
+            aria-label={favored ? `Remove ${book.title} from favorites` : `Add ${book.title} to favorites`}
+            title={favored ? 'Remove from Favorites' : 'Add to Favorites'}
+            className={`absolute top-2.5 right-2.5 w-8 h-8 rounded-full flex items-center justify-center backdrop-blur-xs shadow-xs transition-all cursor-pointer ${
+              favored
+                ? 'bg-[#2C2421] text-rose-300'
+                : 'bg-white/85 text-[#8C7355] hover:bg-white hover:text-rose-600'
+            }`}
+          >
+            <Heart className={`w-4 h-4 ${favored ? 'fill-current' : ''}`} />
+          </button>
         )}
       </Link>
 

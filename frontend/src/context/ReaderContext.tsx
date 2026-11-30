@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
-import { Book, Chapter, ContentBlock, AudioSegment, Bookmark, Note } from '../types';
-import { readerService, bookmarkService, noteService, audioService, aiService, IS_DEMO_MOCK_MODE } from '../services/api';
+import { Book, Chapter, ContentBlock, AudioSegment, Bookmark, Note, HighlightItem, HighlightColor } from '../types';
+import { readerService, bookmarkService, noteService, highlightService, audioService, aiService, IS_DEMO_MOCK_MODE } from '../services/api';
 import { summaryTextFromResponse } from '../utils/aiResponse';
 import { computePageProgress } from '../utils/readingProgress';
 
@@ -14,15 +14,18 @@ interface ReaderContextType {
   loading: boolean;
   error: string | null;
 
-  // Bookmarks & Notes
+  // Bookmarks, Notes & Highlights
   bookmarks: Bookmark[];
   notes: Note[];
+  highlights: HighlightItem[];
   isBookmarked: (contentBlockId: string) => boolean;
   getBookmark: (contentBlockId: string) => Bookmark | undefined;
   getNote: (contentBlockId: string) => Note | undefined;
   toggleBookmark: (contentBlockId: string, pageNumber: number, noteText?: string) => Promise<void>;
   saveNote: (contentBlockId: string, pageNumber: number, content: string) => Promise<void>;
   deleteNote: (noteId: string) => Promise<void>;
+  addHighlight: (input: { text: string; color: HighlightColor; pageNumber: number }) => Promise<void>;
+  removeHighlight: (highlightId: string) => Promise<void>;
 
   // Audio & Sync
   audioUrl: string | null;
@@ -76,6 +79,7 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [notes, setNotes] = useState<Note[]>([]);
+  const [highlights, setHighlights] = useState<HighlightItem[]>([]);
   const [summaryText, setSummaryText] = useState<string | null>(null);
   // Page count reported by the PDF itself (authoritative over the DB value).
   const [pdfPageCount, setPdfPageCount] = useState<number>(0);
@@ -325,7 +329,19 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setBook({ ...loadedBook, chapters: loadedChapters });
       setBookmarks(loadedBookmarks);
       setNotes(loadedNotes);
+      setHighlights([]);
       setChapters(loadedChapters);
+
+      if (!IS_DEMO_MOCK_MODE) {
+        highlightService
+          .getHighlights(bookId)
+          .then((hlRes) => {
+            if (!stale() && hlRes.success && Array.isArray(hlRes.data?.highlights)) {
+              setHighlights(hlRes.data.highlights);
+            }
+          })
+          .catch(() => {});
+      }
 
       let targetChapter = loadedChapters[0];
       let targetBlockId = null;
@@ -665,6 +681,32 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setNotes((prev) => prev.filter((n) => n.id !== noteId));
   };
 
+  const addHighlight = async (input: { text: string; color: HighlightColor; pageNumber: number }) => {
+    if (!book) throw new Error('No book is open.');
+    const cleanText = input.text.trim();
+    if (!cleanText) throw new Error('Select text first to highlight.');
+    const anchor = anchorForPage(input.pageNumber);
+    if (!anchor) {
+      throw new Error('Highlights need recognized text in this book. Run OCR from the Summary tab first.');
+    }
+    const res = await highlightService.createHighlight({
+      bookId: book.id,
+      chapterId: anchor.chapterId,
+      contentBlockId: anchor.contentBlockId,
+      pageNumber: input.pageNumber,
+      text: cleanText,
+      color: input.color,
+    });
+    const created = res.data?.highlight;
+    if (!res.success || !created?.id) throw new Error('Could not save highlight.');
+    setHighlights((prev) => [created, ...prev]);
+  };
+
+  const removeHighlight = async (highlightId: string) => {
+    await highlightService.deleteHighlight(highlightId);
+    setHighlights((prev) => prev.filter((h) => h.id !== highlightId));
+  };
+
   return (
     <ReaderContext.Provider
       value={{
@@ -679,12 +721,15 @@ export const ReaderProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         bookmarks,
         notes,
+        highlights,
         isBookmarked,
         getBookmark,
         getNote,
         toggleBookmark,
         saveNote,
         deleteNote,
+        addHighlight,
+        removeHighlight,
 
         audioUrl,
         audioDuration,

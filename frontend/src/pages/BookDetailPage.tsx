@@ -17,6 +17,7 @@ import {
   CheckCircle2,
   ArrowLeft,
   Share2,
+  Heart,
 } from 'lucide-react';
 
 export const BookDetailPage: React.FC = () => {
@@ -28,6 +29,7 @@ export const BookDetailPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [inLibrary, setInLibrary] = useState(false);
+  const [isFavorite, setIsFavorite] = useState(false);
   const [summaryData, setSummaryData] = useState<any>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
 
@@ -57,8 +59,9 @@ export const BookDetailPage: React.FC = () => {
         .getMyLibrary()
         .then((res) => {
           if (res.success && res.data?.library) {
-            const found = res.data.library.some((b: Book) => b.id === bookId);
-            setInLibrary(found);
+            const found = res.data.library.find((b: Book) => b.id === bookId);
+            setInLibrary(Boolean(found));
+            setIsFavorite(Boolean(found?.isFavorite));
           }
         })
         .catch(() => {});
@@ -85,6 +88,7 @@ export const BookDetailPage: React.FC = () => {
       if (inLibrary) {
         await libraryService.removeFromLibrary(book.id);
         setInLibrary(false);
+        setIsFavorite(false);
         setToast({ message: 'Removed from your library', type: 'info' });
       } else {
         await libraryService.addToLibrary(book.id);
@@ -93,6 +97,28 @@ export const BookDetailPage: React.FC = () => {
       }
     } catch (err: any) {
       setToast({ message: err.message || 'Operation failed', type: 'error' });
+    }
+  };
+
+  const handleToggleFavorite = async () => {
+    if (!isAuthenticated) {
+      navigate('/login', { state: { from: { pathname: `/book/${book?.id}` } } });
+      return;
+    }
+    if (!book) return;
+    try {
+      const res = await libraryService.toggleFavorite(book.id);
+      if (res.success && res.data) {
+        const nextFav = Boolean(res.data.isFavorite);
+        setIsFavorite(nextFav);
+        if (nextFav) setInLibrary(true);
+        setToast({
+          message: nextFav ? 'Added to Favorites' : 'Removed from Favorites',
+          type: nextFav ? 'success' : 'info',
+        });
+      }
+    } catch (err: any) {
+      setToast({ message: err.message || 'Failed to update favorite', type: 'error' });
     }
   };
 
@@ -266,6 +292,19 @@ export const BookDetailPage: React.FC = () => {
                   Add to Library
                 </>
               )}
+            </button>
+
+            <button
+              onClick={handleToggleFavorite}
+              className={`px-4 py-3 rounded-2xl border text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer ${
+                isFavorite
+                  ? 'border-rose-300 bg-rose-50 text-rose-800'
+                  : 'border-[#E8DFD3] bg-white hover:bg-[#FAF7F2] text-[#2C2421]'
+              }`}
+              title={isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
+            >
+              <Heart className={`w-4 h-4 ${isFavorite ? 'fill-current text-rose-600' : 'text-[#8C7355]'}`} />
+              {isFavorite ? 'Favorited' : 'Favorite'}
             </button>
 
             <button

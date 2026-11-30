@@ -230,6 +230,11 @@ export const libraryService = {
 
   removeFromLibrary: (bookId: string) =>
     api.delete<{ success: boolean; message: string }>(`/api/library/${bookId}`),
+
+  toggleFavorite: (bookId: string) =>
+    api.post<{ success: boolean; data: { bookId: string; isFavorite: boolean }; message: string }>(
+      `/api/library/favorite/${encodeURIComponent(bookId)}`
+    ),
 };
 
 // Reader Service
@@ -319,6 +324,28 @@ export const noteService = {
 
   deleteNote: (noteId: string) =>
     api.delete<{ success: boolean; message: string }>(`/api/notes/${noteId}`),
+};
+
+// Highlight Service (uses existing /api/highlights endpoints)
+export const highlightService = {
+  getHighlights: (bookId?: string) =>
+    api.get<{ success: boolean; data: { highlights: any[] } }>(
+      bookId ? `/api/highlights?bookId=${encodeURIComponent(bookId)}` : '/api/highlights'
+    ),
+
+  createHighlight: (data: {
+    bookId: string;
+    text: string;
+    color?: 'amber' | 'sage' | 'rose' | 'sky';
+    pageNumber?: number;
+    chapterId?: string;
+    contentBlockId?: string;
+    startOffset?: number;
+    endOffset?: number;
+  }) => api.post<{ success: boolean; data: { highlight: any } }>('/api/highlights', data),
+
+  deleteHighlight: (highlightId: string) =>
+    api.delete<{ success: boolean; message: string }>(`/api/highlights/${encodeURIComponent(highlightId)}`),
 };
 
 // Audio Service
@@ -446,7 +473,7 @@ export const aiService = {
     api.request<{ success: boolean; data: { flashcards: any[] } }>(`/api/ai/flashcards/${bookId}`, { method: 'POST', timeoutMs: 120000 }),
 
   getQuiz: (bookId: string) =>
-    api.request<{ success: boolean; data: { quizzes: any[] } }>(`/api/ai/quiz/${bookId}`, { method: 'POST', timeoutMs: 120000 }),
+    api.request<{ success: boolean; data: { quiz?: any[]; quizzes?: any[] } }>(`/api/ai/quiz/${bookId}`, { method: 'POST', timeoutMs: 120000 }),
 
   /** Generate (or reuse) the audio narration of the book's AI summary. */
   narrateSummary: async (
