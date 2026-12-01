@@ -519,7 +519,10 @@ export const aiService = {
 // Admin Service
 export const adminService = {
   getStatistics: async () => {
-    const res = await api.get<{ success: boolean; data: any }>('/api/admin/statistics');
+    const res = await api.request<{ success: boolean; data: any }>('/api/admin/statistics', {
+      method: 'GET',
+      timeoutMs: 25000,
+    });
     if (res.success && res.data) {
       const raw = res.data.statistics ?? res.data;
       return {
@@ -536,7 +539,10 @@ export const adminService = {
   },
 
   getUsers: () =>
-    api.get<{ success: boolean; data: { users: any[] } }>('/api/admin/users'),
+    api.request<{ success: boolean; data: { users: any[] } }>('/api/admin/users', {
+      method: 'GET',
+      timeoutMs: 25000,
+    }),
 
   getAllBooks: () =>
     api.get<{ success: boolean; data: { books: any[] } }>('/api/admin/books'),

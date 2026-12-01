@@ -20,17 +20,29 @@ import {
 export const AdminDashboardPage: React.FC = () => {
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadStats = () => {
+    setLoading(true);
+    setError(null);
     adminService
       .getStatistics()
       .then((res) => {
         if (res.success && res.data?.statistics) {
           setStats(res.data.statistics);
+        } else {
+          setError('Unexpected response from statistics endpoint.');
         }
       })
-      .catch((err) => console.error('Failed to load admin stats', err))
+      .catch((err) => {
+        console.error('Failed to load admin stats', err);
+        setError(err?.message || 'Failed to load admin statistics.');
+      })
       .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    loadStats();
   }, []);
 
   if (loading) {
@@ -78,6 +90,22 @@ export const AdminDashboardPage: React.FC = () => {
             </Link>
           )}
         </div>
+
+        {error && (
+          <div className="p-4 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+            <button
+              type="button"
+              onClick={loadStats}
+              className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold shrink-0 cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         {/* Live Metrics Grid */}
         <section className="space-y-4">
