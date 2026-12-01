@@ -1,3 +1,5 @@
+/// <reference types="node" />
+import 'dotenv/config';
 import { PrismaClient, Role } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 
@@ -40,16 +42,16 @@ async function main() {
   console.log(`Seeded ${categoriesData.length} categories.`);
 
   // 2. Administrator account — required for admin login and book approval.
-  const adminEmail = process.env.ADMIN_EMAIL || 'admin@elune.read';
+  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@elune.read').toLowerCase().trim();
   const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
   const adminHash = await bcrypt.hash(adminPassword, 10);
 
   const admin = await prisma.user.upsert({
     where: { email: adminEmail },
     update: {
-              role: Role.ADMIN,
-              passwordHash: adminHash
-            },
+      role: Role.ADMIN,
+      passwordHash: adminHash
+    },
     create: {
       name: 'Elunè Administrator',
       email: adminEmail,
