@@ -9,6 +9,7 @@ import { apiLimiter, statusPollLimiter } from './middleware/rateLimiter.middlewa
 import { sendError } from './utils/response.util';
 import { prisma } from './config/prisma';
 import { isPublicBook, verifyCoverSignature } from './utils/coverUrl.util';
+import { storageService } from './services/storage.service';
 
 export const createApp = (): Express => {
   const app = express();
@@ -24,13 +25,18 @@ export const createApp = (): Express => {
   );
 
   // 2. Controlled CORS (Do not use '*')
-  const allowedOrigins = [
-    ENV.FRONTEND_URL,
-    'https://elune-gis.vercel.app',
-    'http://localhost:5173',
-    'http://localhost:3000',
-    'http://127.0.0.1:5173'
-  ];
+  const devOrigins =
+    ENV.NODE_ENV !== 'production'
+      ? ['http://localhost:5173', 'http://localhost:3000', 'http://127.0.0.1:5173']
+      : [];
+  const allowedOrigins = Array.from(
+    new Set([
+      ...ENV.FRONTEND_URLS,
+      ENV.FRONTEND_URL.replace(/\/+$/, ''),
+      'https://elune-gis.vercel.app',
+      ...devOrigins
+    ])
+  );
 
   // Pre-flight Private Network Access support
   app.use((req, res, next) => {
@@ -103,7 +109,13 @@ export const createApp = (): Express => {
         return;
       }
       if (isPublicBook(book)) {
-        res.setHeader('Cache-Control', 'public, max-age=0'); // same as express.static default
+        const cacheControl = 'public, max-age=0';
+        if (storageService.isCloud) {
+          const served = await storageService.streamToResponse(filename, req, res, { cacheControl });
+          if (!served) notFound();
+          return;
+        }
+        res.setHeader('Cache-Control', cacheControl); // same as express.static default
         next();
         return;
       }
@@ -111,7 +123,13 @@ export const createApp = (): Express => {
         notFound();
         return;
       }
-      res.setHeader('Cache-Control', 'private, max-age=3600');
+      const cacheControl = 'private, max-age=3600';
+      if (storageService.isCloud) {
+        const served = await storageService.streamToResponse(filename, req, res, { cacheControl });
+        if (!served) notFound();
+        return;
+      }
+      res.setHeader('Cache-Control', cacheControl);
       next();
     } catch (err) {
       next(err);

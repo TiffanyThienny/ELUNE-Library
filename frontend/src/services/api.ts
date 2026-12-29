@@ -1,17 +1,17 @@
 import { handleFallbackRequest } from './mockFallback';
 import { clearLocalPdfCache } from '../utils/localBookStorage';
 
-export const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+export const API_BASE_URL = (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/+$/, '');
 
 /**
  * Whether the offline/mock fallback is allowed. The mock returns fake data and
- * writes to localStorage, which must NEVER masquerade as real persistence when
- * a real backend is configured. We disable it whenever an explicit VITE_API_URL
- * is provided, or when VITE_DISABLE_MOCK is set. This keeps the database as the
- * single source of truth and surfaces real errors instead of silent fake success.
+ * writes to localStorage, which must NEVER masquerade as real persistence in
+ * production or when a real backend is configured.
  */
 const MOCK_FALLBACK_ENABLED =
-  import.meta.env.VITE_DISABLE_MOCK !== 'true' && !import.meta.env.VITE_API_URL;
+  !import.meta.env.PROD &&
+  import.meta.env.VITE_DISABLE_MOCK !== 'true' &&
+  !import.meta.env.VITE_API_URL;
 
 /** True only in the explicit offline demo mode (no VITE_API_URL). Real-backend mode never uses mock data. */
 export const IS_DEMO_MOCK_MODE = MOCK_FALLBACK_ENABLED;

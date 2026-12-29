@@ -41,6 +41,17 @@ export function validateEnv(env: NodeJS.ProcessEnv): string[] {
   } else if (secret.length < 32) {
     errors.push('JWT_SECRET must be at least 32 characters outside development/test.');
   }
+
+  const storageProvider =
+    env.STORAGE_PROVIDER || (env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY ? 'supabase' : 'local');
+  if (storageProvider === 'supabase') {
+    if (!env.SUPABASE_URL || !/^https:\/\//i.test(env.SUPABASE_URL.trim())) {
+      errors.push('SUPABASE_URL must be a valid https:// URL when STORAGE_PROVIDER=supabase.');
+    }
+    if (!env.SUPABASE_SERVICE_ROLE_KEY) {
+      errors.push('SUPABASE_SERVICE_ROLE_KEY must be set when STORAGE_PROVIDER=supabase.');
+    }
+  }
   return errors;
 }
 
@@ -58,8 +69,27 @@ export const ENV = {
   JWT_SECRET: process.env.JWT_SECRET || DEV_ONLY_JWT_SECRET,
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || '7d',
   FRONTEND_URL: process.env.FRONTEND_URL || 'https://elune-gis.vercel.app',
+  /** Comma-separated list of allowed frontend origins for CORS (defaults to FRONTEND_URL). */
+  FRONTEND_URLS: (process.env.FRONTEND_URLS || process.env.FRONTEND_URL || 'https://elune-gis.vercel.app')
+    .split(',')
+    .map((u) => u.trim().replace(/\/+$/, ''))
+    .filter(Boolean),
+  /** Supabase Storage (backend-only service role key; never expose to frontend). */
+  SUPABASE_URL: (() => {
+    const raw = (process.env.SUPABASE_URL || '').trim();
+    if (!raw) return '';
+    try {
+      return new URL(raw).origin;
+    } catch {
+      return raw.replace(/\/+$/, '');
+    }
+  })(),
+  SUPABASE_SERVICE_ROLE_KEY: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
+  SUPABASE_STORAGE_BUCKET: (process.env.SUPABASE_STORAGE_BUCKET || 'elune-files').trim(),
+  STORAGE_PROVIDER: ((process.env.STORAGE_PROVIDER ||
+    (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY ? 'supabase' : 'local')) as 'local' | 'supabase'),
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
-  GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+  GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
   /**
    * TEST SEAM: alternative Gemini API origin. Honoured only outside production and
    * only for http://localhost / 127.0.0.1 (a local stand-in server used by tests),

@@ -1,6 +1,9 @@
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  // Required for Supabase: DATABASE_URL uses the Transaction Pooler (port 6543, ?pgbouncer=true),
+  // while DIRECT_URL uses the Direct Connection (port 5432) for Prisma migrations.
+  directUrl = env("DIRECT_URL")
 }
 
 generator client {

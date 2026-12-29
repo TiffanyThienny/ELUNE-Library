@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { prisma } from '../config/prisma';
 import { ENV } from '../config/env';
+import { storageService } from './storage.service';
 import { BlockType, ProcessingStatus, PageTextSource, PageTextStatus } from '@prisma/client';
 
 /**
@@ -280,14 +281,15 @@ export async function pageCounts(bookId: string): Promise<OcrPageCounts> {
   return { total: counts.pending + counts.done + counts.empty + counts.failed, ...counts, textLayer: src(PageTextSource.TEXT_LAYER), ocr: src(PageTextSource.OCR) };
 }
 
-function resolvePdfPath(fileUrl: string | null): string {
+async function resolvePdfPath(fileUrl: string | null): Promise<string> {
   const filename = fileUrl ? path.basename(fileUrl) : '';
   if (!filename.startsWith('book-') || path.extname(filename).toLowerCase() !== '.pdf') {
     throw Object.assign(new Error('This book has no stored PDF to process.'), { statusCode: 400, code: 'NO_PDF' });
   }
   const pdfPath = path.join(ENV.UPLOAD_DIR, filename);
-  if (!fs.existsSync(pdfPath)) throw Object.assign(new Error('The stored PDF file is missing.'), { statusCode: 404, code: 'NOT_FOUND' });
-  return pdfPath;
+  const resolved = await storageService.ensureLocalFile(filename, pdfPath);
+  if (!resolved) throw Object.assign(new Error('The stored PDF file is missing.'), { statusCode: 404, code: 'NOT_FOUND' });
+  return resolved;
 }
 
 async function nextChapterNumber(bookId: string): Promise<number> {
@@ -447,7 +449,7 @@ export const ocrService = {
       jobs.set(book.id, queuedStatus);
       return queuedStatus;
     }
-    const pdfPath = resolvePdfPath(book.fileUrl);
+    const pdfPath = await resolvePdfPath(book.fileUrl);
     await ensurePageRecords(book, pdfPath);
 
     const from = Math.max(1, range.fromPage || 1);

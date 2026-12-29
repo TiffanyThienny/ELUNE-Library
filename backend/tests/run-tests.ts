@@ -31,6 +31,40 @@ async function runTest(name: string, fn: () => Promise<void>) {
 }
 
 
+async function requestSummaryWithPolling(
+  baseUrl: string,
+  bookId: string,
+  token: string,
+  timeoutMs = 130000
+): Promise<{ status: number; json: any }> {
+  let res = await fetch(`${baseUrl}/api/ai/summarize/book/${bookId}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  let json = await res.json();
+  if (res.status !== 202) return { status: res.status, json };
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const pollRes = await fetch(`${baseUrl}/api/ai/summary/book/${bookId}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const pollJson = await pollRes.json();
+    const job = pollJson?.data?.job;
+    if (pollJson?.data?.summary && (!job || job.state === 'DONE')) {
+      return { status: 200, json: { success: true, data: pollJson.data.summary } };
+    }
+    if (job?.state === 'FAILED') {
+      return {
+        status: job.httpStatus || 503,
+        json: { success: false, error: job.errorCode || 'SUMMARY_FAILED', message: job.message || 'Summary failed' }
+      };
+    }
+  }
+  return { status: 504, json: { success: false, error: 'AI_TIMEOUT', message: 'Summary polling timed out' } };
+}
+
 /** AI contract: real AI output when GEMINI_API_KEY is configured, otherwise a typed 503 (never substitute content). */
 const AI_CONFIGURED = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'YOUR_GEMINI_API_KEY');
 function assertAiContract(res: Response, json: any, field: 'quickOverview' | 'answer') {
@@ -503,11 +537,8 @@ async function main() {
 
   // 16. AI Summary
   await runTest('POST /api/ai/summarize/book/:bookId should return structured summary', async () => {
-    const res = await fetch(`${baseUrl}/api/ai/summarize/book/${testBookId}`, {
-      method: 'POST'
-    });
-    const json = await res.json();
-    assertAiContract(res, json, 'quickOverview');
+    const { status, json } = await requestSummaryWithPolling(baseUrl, testBookId, userToken);
+    assertAiContract({ status } as Response, json, 'quickOverview');
   });
 
   // 17. AI Q&A
@@ -633,12 +664,8 @@ async function main() {
 
   // 21. AI on Uploaded PDF Book
   await runTest('POST /api/ai/summarize/book/:id on uploaded PDF should succeed with real content', async () => {
-    const res = await fetch(`${baseUrl}/api/ai/summarize/book/${uploadedPdfBookId}`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${userToken}` }
-    });
-    const json = await res.json();
-    assertAiContract(res, json, 'quickOverview');
+    const { status, json } = await requestSummaryWithPolling(baseUrl, uploadedPdfBookId, userToken);
+    assertAiContract({ status } as Response, json, 'quickOverview');
   });
 
   // 22. SCANNED / IMAGE-ONLY PDF HANDLING (Zero fake text, explicit isScanned status)
@@ -711,21 +738,17 @@ async function main() {
     assert(json.data.chapters.length === 0, 'No fake chapters must be created for scanned PDF');
 
     // Test AI on scanned book returns honest message without hallucination
-    const aiRes = await fetch(`${baseUrl}/api/ai/summarize/book/${json.data.id}`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${userToken}` }
-    });
-    const aiJson = await aiRes.json();
+    const { status: aiStatus, json: aiJson } = await requestSummaryWithPolling(baseUrl, json.data.id, userToken);
     // There is no text layer, so the only possible input is the original PDF itself.
     // Gemini either reads the pages (summary with input 'pdf', grounded on its cited
     // pages) or reports them unreadable (422). It must never answer from metadata.
     if (!AI_CONFIGURED) {
-      assert(aiRes.status === 503 || aiRes.status === 422, `Expected typed 503/422 without AI, got ${aiRes.status}`);
-    } else if (aiRes.status === 200) {
+      assert(aiStatus === 503 || aiStatus === 422, `Expected typed 503/422 without AI, got ${aiStatus}`);
+    } else if (aiStatus === 200) {
       assert(aiJson.data.input === 'pdf' && aiJson.data.grounding?.citedPages?.length >= 1, `textless book summarized from something other than the PDF: ${JSON.stringify(aiJson.data).slice(0, 200)}`);
     } else {
-      assert([422, 502, 503, 504].includes(aiRes.status) && typeof aiJson.error === 'string', `Expected an explicit typed error, got ${aiRes.status}`);
-      if (aiRes.status === 422) assert(/read/i.test(aiJson.message), 'Must explain that the document could not be read');
+      assert([422, 502, 503, 504].includes(aiStatus) && typeof aiJson.error === 'string', `Expected an explicit typed error, got ${aiStatus}`);
+      if (aiStatus === 422) assert(/read/i.test(aiJson.message), 'Must explain that the document could not be read');
     }
   });
 

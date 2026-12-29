@@ -10,6 +10,7 @@ import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { summaryJobStore, type SummaryJobStatus } from './summary-job.store';
 import { narrationService } from './narration.service';
+import { storageService } from './storage.service';
 
 /**
  * Full-book summary. Sections: Book Overview (quickOverview), Chapter-by-Chapter Summary
@@ -556,7 +557,7 @@ export class AIService {
     const ocrRunning = book.processingStatus === 'PROCESSING';
     const hasText = totalChars >= 40;
     const textComplete = hasText && !ocrRunning && (!pdfExpected || textCoverage >= FULL_TEXT_COVERAGE);
-    const pdfPath = this.pdfPathOf(book.fileUrl, book.fileType);
+    const pdfPath = await this.pdfPathOf(book.fileUrl, book.fileType);
     const pdfBytes = pdfPath ? statSync(pdfPath).size : 0;
     const pdfUsable = Boolean(pdfPath) && (!totalPages || totalPages <= PDF_INPUT_MAX_PAGES) && pdfBytes <= PDF_INPUT_MAX_BYTES;
     const mode: SummaryInput = inputOverride || ENV.SUMMARY_INPUT;
@@ -803,13 +804,13 @@ ${level.join('\n\n')}`, 'summary', onProgress);
     };
   }
 
-  /** Absolute path of the stored PDF (only multer-generated names inside UPLOAD_DIR), or null. */
-  private pdfPathOf(fileUrl: string | null | undefined, fileType?: string | null): string | null {
+  /** Absolute path of the stored PDF (hydrated from cloud storage if needed), or null. */
+  private async pdfPathOf(fileUrl: string | null | undefined, fileType?: string | null): Promise<string | null> {
     if (!fileUrl || (fileType && fileType.toUpperCase() !== 'PDF')) return null;
     const name = path.basename(fileUrl);
     if (!/^book-[\w-]+\.pdf$/i.test(name)) return null;
     const p = path.join(ENV.UPLOAD_DIR, name);
-    return existsSync(p) ? p : null;
+    return storageService.ensureLocalFile(name, p);
   }
 
   /**

@@ -268,21 +268,19 @@ export const getBookFile = async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
-    // Resolve file from upload directory
+    // Stream file from active storage backend (local disk or Supabase Storage).
+    // Authorized content must not be stored by shared caches. Both backends
+    // support HTTP Range (206) for pdf.js incremental loading.
     const filename = path.basename(book.fileUrl);
-    const filePath = path.join(ENV.UPLOAD_DIR, filename);
+    const served = await storageService.streamToResponse(filename, req, res, {
+      cacheControl: 'private, no-store',
+      contentType: path.extname(filename).toLowerCase() === '.pdf' ? 'application/pdf' : undefined,
+    });
 
-    if (!fs.existsSync(filePath)) {
+    if (!served) {
       sendError(res, 'Physical file not found on storage server', 'NOT_FOUND', 404);
       return;
     }
-
-    // Authorized content must not be stored by shared caches. sendFile handles
-    // HTTP Range (206) for pdf.js incremental loading.
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.sendFile(path.resolve(filePath), {
-      headers: path.extname(filename).toLowerCase() === '.pdf' ? { 'Content-Type': 'application/pdf' } : undefined
-    });
   } catch (error: any) {
     console.error('getBookFile error:', error);
     sendServerError(res, 'Failed to serve book file', error, 'BOOK_FILE_FAILED');
@@ -516,6 +514,10 @@ export const uploadBook = async (req: Request, res: Response): Promise<void> => 
         coverUrl = uploadedCover.fileUrl;
       } catch (covErr) {
         console.warn('Cover upload failed, continuing with existing coverUrl:', covErr);
+      } finally {
+        if (storageService.isCloud) {
+          await fs.promises.unlink(coverFile.path).catch(() => undefined);
+        }
       }
     }
 
@@ -609,6 +611,9 @@ export const uploadBook = async (req: Request, res: Response): Promise<void> => 
     }
 
     const { fileUrl } = await storageService.uploadFile(file);
+    if (storageService.isCloud) {
+      await fs.promises.unlink(file.path).catch(() => undefined);
+    }
 
     const title = req.body.title || extracted.title;
     const author = req.body.author || req.user.name;

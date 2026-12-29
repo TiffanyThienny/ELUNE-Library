@@ -270,13 +270,13 @@ export const getNarrationAudio = async (req: Request, res: Response): Promise<vo
   try {
     const { bookId } = req.params;
     if (!(await ensureBookAccess(req, res, bookId))) return;
-    const file = await narrationService.narrationFile(bookId, String(req.query.h || ''));
-    if (!file) {
+    const media = await narrationService.narrationFile(bookId, String(req.query.h || ''));
+    if (!media) {
       sendError(res, 'Narration audio not found for this book.', 'NOT_FOUND', 404);
       return;
     }
     res.setHeader('Cache-Control', 'private, no-store');
-    res.sendFile(file, { headers: { 'Content-Type': 'audio/wav' } });
+    res.sendFile(media.filePath, { headers: { 'Content-Type': media.contentType } });
   } catch (error: any) {
     console.error('getNarrationAudio error:', error?.name || error);
     sendError(res, 'Failed to serve narration audio', 'NARRATION_FAILED', 500);

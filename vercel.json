@@ -1,7 +1,8 @@
 {
   "framework": "vite",
+  "installCommand": "npm --prefix frontend install",
   "buildCommand": "npm run build",
-  "outputDirectory": "dist",
+  "outputDirectory": "frontend/dist",
   "rewrites": [
     { "source": "/(.*)", "destination": "/index.html" }
   ]

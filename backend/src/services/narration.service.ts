@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { prisma } from '../config/prisma';
 import { ENV } from '../config/env';
 import { geminiError, geminiKeyConfigured } from './gemini.util';
+import { storageService } from './storage.service';
 
 /**
  * Generated narration of a book's AI summary (Gemini text-to-speech).
@@ -223,13 +224,28 @@ export const narrationService = {
       throw Object.assign(new Error('Audio generation is not configured on the server: set GEMINI_API_KEY in backend/.env, then restart the backend.'), { statusCode: 503, code: 'AI_NOT_CONFIGURED' });
     }
     const hash = narrationHash(text);
-    const file = path.join(NARRATION_DIR(), `${hash}.wav`);
-    if (fs.existsSync(file)) {
+    const wavFile = path.join(NARRATION_DIR(), `${hash}.wav`);
+    const mp3File = path.join(NARRATION_DIR(), `${hash}.mp3`);
+    const cachedWav = await storageService.ensureLocalFile(`narrations/${hash}.wav`, wavFile);
+    const cachedMp3 = cachedWav ? null : await storageService.ensureLocalFile(`narrations/${hash}.mp3`, mp3File);
+    const cachedFile = cachedWav || cachedMp3;
+    if (cachedFile) {
       // Same summary text (e.g. regenerated identically): reuse the file; make sure it is linked to this book.
-      const linked = await prisma.audioTrack.findFirst({ where: { bookId, audioUrl: `narration:${hash}` }, select: { id: true } });
-      if (!linked) await prisma.audioTrack.create({ data: { bookId, userId: userId || null, chapterId: null, audioUrl: `narration:${hash}`, duration: 0 } });
-      return { hash, durationSeconds: Math.round(((fs.statSync(file).size - 44) / (SAMPLE_RATE * 2)) * 10) / 10, cached: true, model: ENV.GEMINI_TTS_MODEL, voice: ENV.GEMINI_TTS_VOICE, chars: text.length, summaryId };
+      const existingTrack = await prisma.audioTrack.findFirst({
+        where: { bookId, audioUrl: `narration:${hash}` },
+        select: { id: true, duration: true },
+      });
+      const durationSeconds = cachedWav
+        ? Math.round(((fs.statSync(cachedWav).size - 44) / (SAMPLE_RATE * 2)) * 10) / 10
+        : existingTrack?.duration || 0;
+      if (!existingTrack) {
+        await prisma.audioTrack.create({
+          data: { bookId, userId: userId || null, chapterId: null, audioUrl: `narration:${hash}`, duration: durationSeconds },
+        });
+      }
+      return { hash, durationSeconds, cached: true, model: ENV.GEMINI_TTS_MODEL, voice: ENV.GEMINI_TTS_VOICE, chars: text.length, summaryId };
     }
+    const file = wavFile;
     let entry = inFlight.get(hash);
     if (entry?.settled) {
       // A failure that happened between two polls is reported once; the next request retries
@@ -286,6 +302,9 @@ export const narrationService = {
       const tmp = `${file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, wav);
       fs.renameSync(tmp, file); // atomic: a half-written file is never served
+      if (storageService.isCloud) {
+        await storageService.uploadBuffer(`narrations/${hash}.wav`, wav, 'audio/wav');
+      }
       const durationSeconds = Math.round(((wav.length - 44) / (SAMPLE_RATE * 2)) * 10) / 10;
       await prisma.audioTrack.create({ data: { bookId, userId: userId || null, chapterId: null, audioUrl: `narration:${hash}`, duration: durationSeconds } });
       return { hash, durationSeconds, cached: false, model: ENV.GEMINI_TTS_MODEL, voice: ENV.GEMINI_TTS_VOICE, chars: text.length, summaryId };
@@ -300,12 +319,17 @@ export const narrationService = {
     return entry;
   },
 
-  /** Path of a generated narration that belongs to this book, or null. */
-  async narrationFile(bookId: string, hash: string): Promise<string | null> {
+  /** Path and MIME type of a generated narration that belongs to this book, or null. */
+  async narrationFile(bookId: string, hash: string): Promise<{ filePath: string; contentType: 'audio/wav' | 'audio/mpeg' } | null> {
     if (!/^[0-9a-f]{32}$/.test(hash)) return null;
     const track = await prisma.audioTrack.findFirst({ where: { bookId, audioUrl: `narration:${hash}` }, select: { id: true } });
     if (!track) return null;
-    const file = path.join(NARRATION_DIR(), `${hash}.wav`);
-    return fs.existsSync(file) ? file : null;
+    const wavPath = path.join(NARRATION_DIR(), `${hash}.wav`);
+    const wav = await storageService.ensureLocalFile(`narrations/${hash}.wav`, wavPath);
+    if (wav) return { filePath: wav, contentType: 'audio/wav' };
+    const mp3Path = path.join(NARRATION_DIR(), `${hash}.mp3`);
+    const mp3 = await storageService.ensureLocalFile(`narrations/${hash}.mp3`, mp3Path);
+    if (mp3) return { filePath: mp3, contentType: 'audio/mpeg' };
+    return null;
   },
 };
